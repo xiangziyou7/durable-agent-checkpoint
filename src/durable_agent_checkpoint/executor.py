@@ -1,6 +1,7 @@
 """Durable step execution and forked saga lifecycles."""
 
-from typing import Any
+from collections.abc import Callable, Iterator
+from typing import Any, Self
 
 from ._core import (
     BranchConflict,
@@ -65,13 +66,13 @@ class DurableAgentRunner:
         if any(e.status in (StepStatus.PENDING, StepStatus.RUNNING) for e in latest.values()):
             raise IndeterminateEffect("resolve in-flight operations first")
 
-    def _view(self, branch_id: str) -> "DurableAgentRunner":
-        other = DurableAgentRunner(self.journal, self.run_id, branch_id)
+    def _view(self, branch_id: str) -> Self:
+        other = type(self)(self.journal, self.run_id, branch_id)
         other.ledger = self.ledger
         other._compensators = self._compensators
         return other
 
-    def _child(self, branch_id: str) -> "DurableAgentRunner":
+    def _child(self, branch_id: str) -> Self:
         other = self._view(branch_id)
         fork = other._last("@fork")
         if fork is None or fork.output["parent"] != self.branch_id:
@@ -91,11 +92,31 @@ class DurableAgentRunner:
         compensate: Tool | None = None,
         tool_name: str | None = None,
     ) -> Any:
+        kind = SideEffectKind(kind)
+        preflight, inherited = self._step_checks(step_key, args, kind, compensate)
+        try:
+            return self.ledger.execute(
+                self.branch_id,
+                step_key,
+                fn,
+                args,
+                kind,
+                StepStatus.COMMITTED,
+                preflight,
+                inherited,
+                tool_name,
+            )
+        except StepFailed:
+            self.rollback()
+            raise
+
+    def _step_checks(
+        self, step_key: str, args: dict[str, Any], kind: SideEffectKind, compensate: Tool | None
+    ) -> tuple[Callable[[], None], Callable[[], JournalEntry | None]]:
         if not step_key or step_key.startswith("@"):
             raise ValueError("step keys must be nonempty and cannot begin with @")
         if not isinstance(args, dict):
             raise TypeError("step arguments must be a JSON object")
-        kind = SideEffectKind(kind)
         if compensate is not None:
             self.register_compensation(step_key, compensate)
 
@@ -117,26 +138,12 @@ class DurableAgentRunner:
             ):
                 raise BranchConflict("speculative writes require compensation")
 
-        try:
-            return self.ledger.execute(
-                self.branch_id,
-                step_key,
-                fn,
-                args,
-                kind,
-                StepStatus.COMMITTED,
-                preflight,
-                inherited,
-                tool_name,
-            )
-        except StepFailed:
-            self.rollback()
-            raise
+        return preflight, inherited
 
     def state(self, at_seq: int | None = None) -> dict[str, Any]:
         return self.journal.reconstruct_state(self.run_id, at_seq, self.branch_id)
 
-    def fork_branch(self, branch_id: str, at_seq: int | None = None) -> "DurableAgentRunner":
+    def fork_branch(self, branch_id: str, at_seq: int | None = None) -> Self:
         if not branch_id or branch_id == "main":
             raise ValueError("invalid child branch identifier")
         j = self.journal
@@ -203,6 +210,19 @@ class DurableAgentRunner:
 
     def rollback(self) -> None:
         """Undo the local visible delta. Each undo is itself a recoverable journaled call."""
+        for undo, tool, entry in self._rollback_calls():
+            self.ledger.execute(
+                self.branch_id,
+                undo,
+                tool,
+                {"output": entry.output},
+                entry.kind,
+                StepStatus.COMPENSATED,
+                lambda: None,
+                lambda: None,
+            )
+
+    def _rollback_calls(self) -> Iterator[tuple[str, Tool, JournalEntry]]:
         j = self.journal
         with j.transaction():
             closed = self._last("@closed")
@@ -230,16 +250,7 @@ class DurableAgentRunner:
                 raise CheckpointError(
                     f"register compensator for {entry.branch_id}/{entry.step_key}"
                 )
-            self.ledger.execute(
-                self.branch_id,
-                undo,
-                tool,
-                {"output": entry.output},
-                entry.kind,
-                StepStatus.COMPENSATED,
-                lambda: None,
-                lambda: None,
-            )
+            yield undo, tool, entry
         with j.transaction():
             if self._last("@closed") is None:
                 self._control("@closed", "abandoned" if inherited else "rolled_back")

@@ -20,6 +20,7 @@ jobs:
       - run: ruff check src tests benchmarks
       - run: mypy --strict src
       - run: python benchmarks/run_bench.py --check
+      - run: dac export-schemas --out-dir schemas
       - uses: ./
       - run: dac report --from-benchmark --out audit.html
       - run: python examples/durable_workflow.py

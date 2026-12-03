@@ -2,7 +2,7 @@
 
 [中文说明](README_zh.md)
 
-Resume a multi-step agent after a process crash, inspect its history, and undo speculative tool calls. Version 0.1.0 runs offline on Python 3.11+ with Pydantic v2 and SQLite. It provides the durable execution component alongside `agent-eval-harness` for evaluation and `mcp-sandbox-guard` for runtime isolation.
+Resume a multi-step agent after a process crash, inspect its history, and undo speculative tool calls. Version 0.2.0 runs offline on Python 3.11+ with Pydantic v2 and SQLite. It provides the durable execution component alongside `agent-eval-harness` for evaluation and `mcp-sandbox-guard` for runtime isolation.
 
 ## First run
 
@@ -66,9 +66,13 @@ Every event includes the previous run-global event digest and the branch predece
 | saga-rollback | 24 | 4 |
 | branch-isolation | 24 | 4 |
 
-The release also checks hash-chain tampering, replay divergence and the HTML/CLI roundtrip. The six scenarios exclude timings and machine-specific paths from their digest.
+The first six scenarios also check hash-chain tampering, replay divergence and the offline HTML/CLI roundtrip. The v0.1.0 compatibility fixture retains its original six-scenario result.
 
-Benchmark SHA-256 `07bb8317c86a919c850a35717824b60d241a53327cf954269ac6618ccbff88e9`
+v0.1.0 Benchmark SHA-256 `07bb8317c86a919c850a35717824b60d241a53327cf954269ac6618ccbff88e9`
+
+The v0.2.0 release benchmark adds two scenarios. The first cancels a task after its receiver has applied a write, reopens the journal, reconciles the receipt and replays a committed child delegation. The second compacts the parent, roundtrips the complete tree through an archive and checks the restored state, trace spans and schema bundle.
+
+v0.2.0 Benchmark SHA-256 `3e2578dc71aed111616fda38bd80b40e741ef0e0fa59a64d1798e217e4c9f0ed`
 
 ```sh
 python benchmarks/run_bench.py --check
@@ -78,5 +82,33 @@ dac replay-diff --db agent.sqlite --run-a order-42 --run-b order-43 --json
 ```
 
 The report embeds its SVG and styles. The CLI returns 0 on success, 1 for a failed chain or benchmark digest check and 2 for input or storage errors. Install `.[dev]` to run `python -m pytest -q`, `ruff check src tests benchmarks` and `mypy --strict src`. The composite GitHub Action installs the local release and checks its benchmark. CI runs checks on Linux and Windows for Python 3.11, 3.12 and 3.13.
+
+## Async execution, delegation and archives
+
+Use `await runner.arun_step(...)` with an `AsyncDurableAgentRunner`. Both sync and async callbacks can supply keyed apply, lookup and compensation. Fork a child branch with `runner.fork_branch(...)` and finish with `await child.acommit_branch()` or `await child.aabandon_branch()`. Cancellation leaves a durable intent available for the same reconciliation rules as a crash.
+
+```python
+from durable_agent_checkpoint import (
+    DurableAgentRunner, ExecutionJournal, compact_run, export_run_archive, spawn_subrun,
+)
+
+with ExecutionJournal("agent.sqlite") as journal:
+    parent = DurableAgentRunner(journal, "order-42")
+    result = spawn_subrun(parent, "quote", lambda child: child.run_step("price", int, {}))
+    compact_run(journal, parent.run_id, journal.head(parent.run_id)[0])
+    manifest = export_run_archive(journal, parent.run_id, "order.jsonl")
+```
+
+Keep `manifest.manifest_sha256` independently to authenticate a future restore. The Python importer accepts this pin as `expected_manifest_sha256`. The CLI verifies archive structure, checksums, journal chains and descendant links before restoring.
+
+```sh
+dac export-archive --db agent.sqlite --run-id order-42 --out order.jsonl
+dac import-archive --db restored.sqlite --input order.jsonl
+dac verify-tree --db restored.sqlite --run-id order-42 --json
+dac export-otlp --db restored.sqlite --run-id order-42 --out spans.json --base-time-ns 1000
+dac export-schemas --out-dir schemas
+```
+
+The architecture guide describes the delegation receipt, compaction proof, JSONL wire format and synthetic OTLP timestamps. [Architecture](docs/ARCHITECTURE.md)
 
 Licensed under [Apache-2.0](LICENSE).

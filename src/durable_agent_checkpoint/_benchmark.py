@@ -1,5 +1,7 @@
 """Release fixtures use an independent SQLite receiver with atomic effect receipts."""
 
+import asyncio
+import hashlib
 import json
 import sqlite3
 from contextlib import closing
@@ -15,12 +17,20 @@ from ._core import (
     canonical_json,
     sha256_canonical,
 )
+from .archive import compact_run, export_run_archive, import_run_archive
+from .async_executor import AsyncDurableAgentRunner
 from .executor import DurableAgentRunner
 from .idempotency import KeyedTool, ToolReceipt
 from .journal import ExecutionJournal
+from .otlp import export_run_otlp
+from .schemas import write_schema_bundle
+from .subruns import spawn_subrun, verify_subrun_tree
 from .verifier import EffectAudit, RecoveryVerifier, VerificationCase
 
 EXPECTED_SHA256 = "07bb8317c86a919c850a35717824b60d241a53327cf954269ac6618ccbff88e9"
+
+
+RELEASE_SHA256 = "3e2578dc71aed111616fda38bd80b40e741ef0e0fa59a64d1798e217e4c9f0ed"
 
 
 def require(condition: bool, message: str) -> None:
@@ -70,7 +80,9 @@ class ReceiptStore:
         return ToolReceipt(json.loads(row[0])) if row else None
 
 
-def receiver_case(directory: Path, scenario: str) -> VerificationCase:
+def receiver_case(
+    directory: Path, scenario: str, *, record_retries: bool = True
+) -> VerificationCase:
     endpoint = ReceiptStore(directory / "receiver.sqlite")
     put = KeyedTool("reserve", endpoint.apply, endpoint.lookup)
     undo = KeyedTool("release", endpoint.apply, endpoint.lookup)
@@ -79,6 +91,7 @@ def receiver_case(directory: Path, scenario: str) -> VerificationCase:
         return r.run_step(name, put, {"value": name}, kind=kind, compensate=undo)
 
     def workflow(r: DurableAgentRunner) -> object:
+        r.ledger._record_retries = record_retries
         step(r, "first", SideEffectKind.IDEMPOTENT_WRITE)
         if scenario == "branch":
             loser = r.fork_branch("discard")
@@ -105,7 +118,7 @@ def receiver_case(directory: Path, scenario: str) -> VerificationCase:
     return VerificationCase(workflow, endpoint.observe)
 
 
-def run_benchmarks() -> dict[str, Any]:
+def run_benchmarks(*, include_v02: bool = False) -> dict[str, Any]:
     from .cli import main
     from .html_report import render_report
 
@@ -132,7 +145,9 @@ def run_benchmarks() -> dict[str, Any]:
         )
 
         def recovery(mode: str, name: str) -> None:
-            report = RecoveryVerifier().verify(lambda root: receiver_case(root, mode))
+            report = RecoveryVerifier().verify(
+                lambda root: receiver_case(root, mode, record_retries=False)
+            )
             scenarios.append({"name": name, **report.model_dump(mode="json")})
 
         recovery("linear", "single-crash-recovery")
@@ -181,4 +196,109 @@ def run_benchmarks() -> dict[str, Any]:
                 "preview_sha256": sha256_canonical(html),
             }
         )
+        if include_v02:
+            scenarios.extend(_release_scenarios(directory))
         return {**payload, "sha256": sha256_canonical(payload)}
+
+
+def _release_scenarios(directory: Path) -> list[dict[str, Any]]:
+    path = directory / "delegation.sqlite"
+    receiver = ReceiptStore(directory / "async-receiver.sqlite")
+
+    async def interrupt() -> None:
+        applied = asyncio.Event()
+
+        async def reserve(key: str, args: dict[str, Any]) -> object:
+            result = receiver.apply(key, args)
+            applied.set()
+            await asyncio.Future[None]()
+            return result
+
+        with ExecutionJournal(path) as journal:
+            runner = AsyncDurableAgentRunner(journal, "parent")
+            task = asyncio.create_task(
+                runner.arun_step(
+                    "reserve",
+                    KeyedTool("service", reserve),
+                    {"value": 7},
+                    kind=SideEffectKind.EXTERNAL_MUTATION,
+                )
+            )
+            await applied.wait()
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                require(journal.verify_chain("parent").valid, "cancel damaged the chain")
+            else:
+                raise RuntimeError("task swallowed cancellation")
+
+    asyncio.run(interrupt())
+    with ExecutionJournal(path) as journal:
+        runner = AsyncDurableAgentRunner(journal, "parent")
+        result = asyncio.run(
+            runner.arun_step(
+                "reserve",
+                KeyedTool("service", receiver.apply, receiver.lookup),
+                {"value": 7},
+                kind=SideEffectKind.EXTERNAL_MUTATION,
+            )
+        )
+        require(
+            result["value"] == 7 and list(receiver.observe().applications.values()) == [1],
+            "cancelled dispatch was lost or duplicated",
+        )
+
+        calls = 0
+
+        def workflow(child: DurableAgentRunner) -> object:
+            nonlocal calls
+            calls += 1
+            return child.run_step("answer", lambda: 42, {}, tool_name="answer.v1")
+
+        for _ in range(2):
+            require(spawn_subrun(runner, "delegate", workflow) == 42, "child output mismatch")
+        tree = verify_subrun_tree(journal, "parent")
+        require(calls == 1 and tree.valid and len(tree.runs) == 2, "delegation replay failed")
+        async_result = {
+            "name": "async-cancellation-subrun-tree",
+            "applications": sum(receiver.observe().applications.values()),
+            "child_workflows": calls,
+            "runs": len(tree.runs),
+            "replay_hits": runner.ledger.counts.replay_hits,
+        }
+        state = runner.state()
+        anchor = compact_run(journal, "parent", 4)
+        archive = directory / "tree.jsonl"
+        manifest = export_run_archive(journal, "parent", archive)
+        trace = export_run_otlp(journal, "parent", base_time_ns=100)
+        with ExecutionJournal() as restored:
+            require(import_run_archive(restored, archive) == manifest, "manifest mismatch")
+            require(
+                restored.reconstruct_state("parent") == state
+                and export_run_otlp(restored, "parent", base_time_ns=100) == trace,
+                "archive lost state or trace data",
+            )
+            require(verify_subrun_tree(restored, "parent") == tree, "archive lost descendants")
+        schemas = directory / "schemas"
+        index = write_schema_bundle(schemas)
+        require(
+            len(index) == 6
+            and all(
+                json.loads((schemas / name).read_bytes())["$schema"].endswith("/2020-12/schema")
+                and hashlib.sha256((schemas / name).read_bytes()).hexdigest() == index[name]
+                for name in index
+            ),
+            "schema bundle incomplete",
+        )
+        return [
+            async_result,
+            {
+                "name": "archive-compaction-otlp-schemas",
+                "manifest_sha256": manifest.manifest_sha256,
+                "anchor_prev_sha256": anchor.anchor_prev_sha256,
+                "schema_files": sorted(index),
+                "otlp_sha256": sha256_canonical(trace),
+                "spans": len(trace["resourceSpans"][0]["scopeSpans"][0]["spans"]),
+            },
+        ]

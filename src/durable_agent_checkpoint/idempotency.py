@@ -1,10 +1,10 @@
 """Persist dispatch intent before crossing the tool boundary and receipt before commit."""
 
 import json
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Generator
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any
+from typing import TYPE_CHECKING, Any, Generic, TypeVar
 
 from ._core import (
     CheckpointModel,
@@ -49,16 +49,27 @@ class ToolReceipt:
     output: object
 
 
+_Lookup = ToolReceipt | None | Awaitable[ToolReceipt | None]
+if TYPE_CHECKING:
+    from typing_extensions import TypeVar as _DefaultTypeVar
+
+    _ReceiptT_co = _DefaultTypeVar(
+        "_ReceiptT_co", bound=_Lookup, default=ToolReceipt | None, covariant=True
+    )
+else:
+    _ReceiptT_co = TypeVar("_ReceiptT_co", bound=_Lookup, covariant=True)
+
+
 @dataclass(frozen=True)
-class KeyedTool:
+class KeyedTool(Generic[_ReceiptT_co]):
     """Receiver must atomically persist the key, effect and result before acknowledging."""
 
     name: str
     apply: Callable[[str, dict[str, Any]], object]
-    lookup: Callable[[str], ToolReceipt | None] | None = None
+    lookup: Callable[[str], _ReceiptT_co] | None = None
 
 
-Tool = KeyedTool | Callable[..., object]
+Tool = KeyedTool[_Lookup] | Callable[..., object]
 
 
 class CrashPhase(StrEnum):
@@ -108,6 +119,7 @@ class SideEffectLedger:
         self.run_id = run_id
         self.injector = injector
         self.counts = ExecutionCounts()
+        self._record_retries = True
 
     def confirm_result(
         self, branch: str, step: str, *, idempotency_key: str, output: object
@@ -151,6 +163,28 @@ class SideEffectLedger:
         inherited: Callable[[], JournalEntry | None],
         tool_name: str | None = None,
     ) -> Any:
+        operation = self._operation(
+            branch, step, tool, args, kind, terminal, check_open, inherited, tool_name
+        )
+        try:
+            value = next(operation)
+            while True:
+                value = operation.send(value)
+        except StopIteration as done:
+            return done.value
+
+    def _operation(
+        self,
+        branch: str,
+        step: str,
+        tool: Tool,
+        args: dict[str, Any],
+        kind: SideEffectKind,
+        terminal: StepStatus,
+        check_open: Callable[[], None],
+        inherited: Callable[[], JournalEntry | None],
+        tool_name: str | None = None,
+    ) -> Generator[object, Any, Any]:
         self.journal.require_dispatch_boundary()
         name = tool_name or (
             tool.name if isinstance(tool, KeyedTool) else getattr(tool, "__qualname__", None)
@@ -216,11 +250,13 @@ class SideEffectLedger:
                 record(StepStatus.RUNNING)
             elif dispatch and kind != SideEffectKind.READ_ONLY and not isinstance(tool, KeyedTool):
                 raise IndeterminateEffect(f"unconfirmed dispatch: {step} ({key.value})")
+            elif recovering and self._record_retries:
+                record(StepStatus.RUNNING)
 
         if dispatch:
             hit(CrashPhase.AFTER_INTENT)
             receipt = (
-                tool.lookup(key.value)
+                (yield tool.lookup(key.value))
                 if recovering and isinstance(tool, KeyedTool) and tool.lookup
                 else None
             )
@@ -230,7 +266,7 @@ class SideEffectLedger:
                     self.counts.replay_hits += 1
                 else:
                     self.counts.fresh_executions += 1
-                    result = (
+                    result = yield (
                         tool.apply(key.value, detached)
                         if isinstance(tool, KeyedTool)
                         else tool(**detached)

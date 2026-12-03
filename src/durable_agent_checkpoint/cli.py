@@ -8,21 +8,43 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, TextIO
 
-from ._benchmark import EXPECTED_SHA256, run_benchmarks
+from ._benchmark import RELEASE_SHA256, run_benchmarks
 from ._core import CheckpointError, canonical_json
+from .archive import _restore, _validated_archive, export_run_archive
 from .html_report import render_report
 from .journal import ExecutionJournal
+from .otlp import export_run_otlp
+from .schemas import write_schema_bundle
+from .subruns import verify_subrun_tree
 
 
 def main(argv: Sequence[str] | None = None, *, stdout: TextIO | None = None) -> int:
     parser = argparse.ArgumentParser(prog="dac")
     subs = parser.add_subparsers(dest="command", required=True)
-    for name in ("inspect", "verify-chain", "replay-diff", "benchmark", "report"):
+    schemas = subs.add_parser("export-schemas")
+    schemas.add_argument("--out-dir", type=Path, required=True)
+    restore = subs.add_parser("import-archive")
+    restore.add_argument("--db", type=Path, required=True)
+    restore.add_argument("--input", type=Path, required=True)
+    for name in (
+        "inspect",
+        "verify-chain",
+        "replay-diff",
+        "benchmark",
+        "report",
+        "verify-tree",
+        "export-archive",
+        "export-otlp",
+    ):
         sub = subs.add_parser(name)
         if name == "report":
             sub.add_argument("--from-benchmark", action="store_true", required=True)
             sub.add_argument("--out", type=Path, required=True)
             continue
+        if name in ("export-otlp", "export-archive"):
+            sub.add_argument("--out", type=Path, required=True)
+        if name == "export-otlp":
+            sub.add_argument("--base-time-ns", type=int, default=0)
         sub.add_argument("--json", action="store_true")
         if name == "benchmark":
             sub.add_argument("--check", action="store_true")
@@ -37,19 +59,41 @@ def main(argv: Sequence[str] | None = None, *, stdout: TextIO | None = None) -> 
     rc = 0
     try:
         result: dict[str, Any]
+        if args.command == "export-schemas":
+            write_schema_bundle(args.out_dir)
+            return 0
+        if args.command == "import-archive":
+            with (
+                _validated_archive(args.input) as (stage, manifest),
+                ExecutionJournal(args.db) as target,
+            ):
+                _restore(target, stage, manifest)
+            return 0
         if args.command in ("benchmark", "report"):
-            result = run_benchmarks()
+            result = run_benchmarks(include_v02=True)
             if args.command == "report":
                 args.out.write_bytes(render_report(result).encode("utf-8"))
                 return 0
-            if args.check and result["sha256"] != EXPECTED_SHA256:
+            if args.check and result["sha256"] != RELEASE_SHA256:
                 rc = 1
             if not args.json:
                 print(result["sha256"], file=stdout)
                 return rc
         else:
             with ExecutionJournal(args.db, readonly=True) as j, j.transaction(write=False):
-                if args.command == "inspect":
+                if args.command == "export-archive":
+                    export_run_archive(j, args.run_id, args.out)
+                    return 0
+                if args.command == "export-otlp":
+                    j.check_output_path(args.out)
+                    spans = export_run_otlp(j, args.run_id, base_time_ns=args.base_time_ns)
+                    args.out.write_bytes((canonical_json(spans) + "\n").encode("utf-8"))
+                    return 0
+                if args.command == "verify-tree":
+                    tree = verify_subrun_tree(j, args.run_id)
+                    result = tree.model_dump(mode="json")
+                    rc = int(not tree.valid)
+                elif args.command == "inspect":
                     result = {
                         "run_id": args.run_id,
                         "state": j.reconstruct_state(args.run_id),

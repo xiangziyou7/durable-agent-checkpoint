@@ -2,7 +2,7 @@
 
 [English documentation](README.md)
 
-这个库让多步 Agent 在进程崩溃后继续执行，保留每一步的工具回执，并支持撤销推测分支。v0.1.0 使用 Python 3.11+、Pydantic v2 和标准库 SQLite，可离线运行。它与负责评测的 `agent-eval-harness`、负责运行时隔离的 `mcp-sandbox-guard` 配套。
+这个库让多步 Agent 在进程崩溃后继续执行，保留每一步的工具回执，并支持撤销推测分支。v0.2.0 使用 Python 3.11+、Pydantic v2 和标准库 SQLite，可离线运行。它与负责评测的 `agent-eval-harness`、负责运行时隔离的 `mcp-sandbox-guard` 配套。
 
 ## 运行示例
 
@@ -55,7 +55,11 @@ dac verify-chain --db demo/workflow.sqlite --run-id booking
 
 另外三个场景覆盖日志篡改、回放漂移和离线报告与 CLI 往返。六个场景的摘要仅使用确定性结果。
 
-Benchmark SHA-256 `07bb8317c86a919c850a35717824b60d241a53327cf954269ac6618ccbff88e9`
+v0.1.0 Benchmark SHA-256 `07bb8317c86a919c850a35717824b60d241a53327cf954269ac6618ccbff88e9`
+
+v0.2.0 发布基准共有八个场景。新增场景一在接收端完成写入后取消异步任务，重新打开数据库后核对回执，并验证父步骤重放时只使用同一个子运行。新增场景二压缩父运行、导出并导入整棵运行树，再核对状态、OTLP 跨度和六份 JSON Schema。
+
+v0.2.0 Benchmark SHA-256 `3e2578dc71aed111616fda38bd80b40e741ef0e0fa59a64d1798e217e4c9f0ed`
 
 ```sh
 python benchmarks/run_bench.py --check
@@ -65,5 +69,23 @@ dac replay-diff --db agent.sqlite --run-a order-42 --run-b order-43 --json
 ```
 
 报告内嵌 SVG 和样式。成功退出码为 0，链或基准摘要不匹配为 1，输入或存储错误为 2。安装 `.[dev]` 后运行 `python -m pytest -q`、`ruff check src tests benchmarks` 和 `mypy --strict src`。复合 GitHub Action 会安装本地版本并检查基准。CI 配置在 Linux 和 Windows 上覆盖 Python 3.11、3.12 和 3.13。
+
+## 异步执行、子运行与归档
+
+使用 `AsyncDurableAgentRunner` 和 `await runner.arun_step(...)` 运行同步或异步工具。写入接收端的 `apply`、`lookup` 以及补偿函数都可以使用协程。通过 `runner.fork_branch(...)` 创建分支，使用 `await child.acommit_branch()` 提交或 `await child.aabandon_branch()` 撤销。取消会保留最近一次已提交的执行状态，恢复时仍按工具契约核对外部结果。
+
+`spawn_subrun(parent, step_key, workflow)` 将委派记录写入父日志，并创建具有独立序列号的子运行。子工作流收到一个执行器，其返回值和父回执在同一事务中持久化。再次执行父步骤时会核对子运行链和终态摘要。子工作流应将外部操作放入持久步骤内。
+
+`compact_run(journal, run_id, retain_from_seq)` 保存指定序号处的分支快照，将更早的条目打包存入压缩前缀。历史查询和重放仍可解析原序号。归档包含所有后代及其链头。需要验证归档来源时，可在独立可信位置保留导出清单的 `manifest_sha256`，通过 Python 导入接口的 `expected_manifest_sha256` 参数核对。
+
+```sh
+dac export-archive --db agent.sqlite --run-id order-42 --out order.jsonl
+dac import-archive --db restored.sqlite --input order.jsonl
+dac verify-tree --db restored.sqlite --run-id order-42 --json
+dac export-otlp --db restored.sqlite --run-id order-42 --out spans.json --base-time-ns 1000
+dac export-schemas --out-dir schemas
+```
+
+OTLP 时间戳由给定起点和事件序号生成，每次导出都可复现。归档格式、恢复协议和压缩锚点证明见[架构说明](docs/ARCHITECTURE.md)。
 
 采用 [Apache-2.0 许可证](LICENSE)。

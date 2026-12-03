@@ -114,4 +114,65 @@ def render_report(report: dict[str, Any]) -> str:
             f'<circle cx="10" cy="{y - 4}" r="4" fill="#176950"/>'
             f'<text x="24" y="{y}">{label}</text>'
         )
+    if any(s["name"] == "async-cancellation-subrun-tree" for s in scenarios):
+        lines.extend(
+            [
+                "</svg>",
+                "<h2>Benchmark scenarios</h2>",
+                "<table><thead><tr><th>Scenario</th><th>Observed result</th></tr></thead><tbody>",
+            ]
+        )
+        for scenario in scenarios:
+            name = scenario["name"]
+            if "recoveries" in scenario:
+                detail = f"{len(scenario['recoveries'])} verified crash schedules"
+            elif name == "chain-integrity":
+                detail = f"Altered event detected at sequence {altered['at_seq']}"
+            elif name == "replay-divergence":
+                detail = f"Conflicting input rejected after {scenario['dispatches']} dispatch"
+            elif name == "offline-report-cli":
+                detail = f"{scenario['verified_events']} entries verified by the CLI"
+            elif name == "async-cancellation-subrun-tree":
+                detail = (
+                    f"{scenario['applications']} physical application after cancellation, "
+                    f"{scenario['child_workflows']} child workflow, {scenario['runs']} verified runs"
+                )
+            else:
+                detail = (
+                    f"{scenario['spans']} restored spans, {len(scenario['schema_files'])} schemas, "
+                    f"manifest {scenario['manifest_sha256']}"
+                )
+            lines.append(f"<tr><td>{escape(name)}</td><td>{escape(detail)}</td></tr>")
+        lines.append("</tbody></table>")
+        for scenario in scenarios:
+            if scenario["name"] == "async-cancellation-subrun-tree":
+                title = "Cancellation recovery and delegation"
+                measures = [
+                    ("Physical writes", scenario["applications"]),
+                    ("Child workflows", scenario["child_workflows"]),
+                    ("Verified runs", scenario["runs"]),
+                ]
+            elif scenario["name"] == "archive-compaction-otlp-schemas":
+                title = "Restored artifacts"
+                measures = [
+                    ("Trace spans", scenario["spans"]),
+                    ("Schema files", len(scenario["schema_files"])),
+                ]
+            else:
+                continue
+            lines.append(f"<h3>{title}</h3>")
+            lines.append(
+                f'<svg viewBox="0 0 640 {len(measures) * 30}" role="img" aria-label="{title}">'
+            )
+            largest = max(value for _, value in measures)
+            for index, (label, value) in enumerate(measures):
+                y = 30 * index
+                width = 350 * int(value) // max(1, largest)
+                lines.append(
+                    f'<text x="0" y="{y + 18}">{label}</text>'
+                    f'<rect x="160" y="{y + 2}" width="{width}" height="19" fill="#176950"/>'
+                    f'<text x="{170 + width}" y="{y + 18}">{int(value)}</text>'
+                )
+            lines.append("</svg>")
+        return "\n".join([*lines, "</main></html>", ""])
     return "\n".join([*lines, "</svg></main></html>", ""])
