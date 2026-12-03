@@ -137,6 +137,16 @@ def render_report(report: dict[str, Any]) -> str:
                     f"{scenario['applications']} physical application after cancellation, "
                     f"{scenario['child_workflows']} child workflow, {scenario['runs']} verified runs"
                 )
+            elif name == "split-brain-lease-fencing":
+                detail = (
+                    f"Token {scenario['takeover_token']} took over from {scenario['first_token']}, "
+                    f"{scenario['zombie_dispatches']} stale dispatches"
+                )
+            elif name == "deterministic-retry-guards":
+                detail = (
+                    f"Attempts at {scenario['dispatch_times']} seconds. "
+                    f"Stopped on {', '.join(scenario['stopped'])}"
+                )
             else:
                 detail = (
                     f"{scenario['spans']} restored spans, {len(scenario['schema_files'])} schemas, "
@@ -145,7 +155,24 @@ def render_report(report: dict[str, Any]) -> str:
             lines.append(f"<tr><td>{escape(name)}</td><td>{escape(detail)}</td></tr>")
         lines.append("</tbody></table>")
         for scenario in scenarios:
-            if scenario["name"] == "async-cancellation-subrun-tree":
+            if scenario["name"] == "replay-divergence" and any(
+                s["name"] == "split-brain-lease-fencing" for s in scenarios
+            ):
+                title = "Dispatches before replay rejection"
+                measures = [("Dispatches", scenario["dispatches"])]
+            elif scenario["name"] == "split-brain-lease-fencing":
+                title = "Worker takeover"
+                measures = [
+                    ("First token", scenario["first_token"]),
+                    ("Takeover token", scenario["takeover_token"]),
+                    ("Stale dispatches", scenario["zombie_dispatches"]),
+                ]
+            elif scenario["name"] == "deterministic-retry-guards":
+                title = "Retry dispatch time in seconds"
+                measures = [
+                    (f"Attempt {i}", t) for i, t in enumerate(scenario["dispatch_times"], 1)
+                ]
+            elif scenario["name"] == "async-cancellation-subrun-tree":
                 title = "Cancellation recovery and delegation"
                 measures = [
                     ("Physical writes", scenario["applications"]),

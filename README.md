@@ -2,7 +2,7 @@
 
 [中文说明](README_zh.md)
 
-Resume a multi-step agent after a process crash, inspect its history, and undo speculative tool calls. Version 0.2.0 runs offline on Python 3.11+ with Pydantic v2 and SQLite. It provides the durable execution component alongside `agent-eval-harness` for evaluation and `mcp-sandbox-guard` for runtime isolation.
+Resume a multi-step agent after a process crash, inspect its history, and undo speculative tool calls. Version 1.0.0 runs offline on Python 3.11+ with Pydantic v2 and SQLite. It provides the durable execution component alongside `agent-eval-harness` for evaluation and `mcp-sandbox-guard` for runtime isolation.
 
 ## First run
 
@@ -30,6 +30,30 @@ with ExecutionJournal("agent.sqlite") as journal:
 ```
 
 ## Tool contract
+
+### Worker ownership and retry budgets
+
+Acquire a lease before resuming a run from a worker pool. All workers for the run use the same SQLite file and clock domain. Each new acquisition issues a larger fencing token. A renewal keeps the current token. If an old callback completes after takeover, its receipt fails the journal's commit check.
+
+```python
+from durable_agent_checkpoint import DurableAgentRunner, ExecutionJournal, LeaseManager, RetryPolicy
+
+with ExecutionJournal("agent.sqlite") as journal:
+    manager = LeaseManager(journal)
+    lease = manager.acquire("order-42", "worker-a", ttl_seconds=30)
+    runner = DurableAgentRunner(journal, "order-42", lease=lease)
+    runner.run_step("quote", int, {}, retry_policy=RetryPolicy(max_attempts=3))
+    manager.release(lease)
+```
+
+Set `retry_policy` on the runner or on an individual step. The default policy retries `TransientStepError` on reads and receiver-deduplicated writes. Each attempt consumes budget before dispatch. After a restart, supply the same policy to resume a pending retry. Use `ExecutionJournal(clock=clock)` with `FakeClock()` and pass `sleep=clock.advance` to the runner for deterministic tests. The async runner accepts an awaitable sleep hook.
+
+```sh
+dac leases --db agent.sqlite --run-id order-42 --json
+dac release-lease --db agent.sqlite --run-id order-42 --worker-id worker-a --token 1
+```
+
+### Step identity
 
 A step owns its key within a branch. Its input digest covers the stable tool name and keyword arguments. Changing a committed input, name or effect kind raises `ReplayDivergenceError` before dispatch. Choose a versioned tool name when implementation changes affect semantics. Inputs and outputs must be JSON values with string object keys and finite numbers. The wire format sorts keys, escapes Unicode and preserves numeric distinctions such as `1` and `1.0`.
 
@@ -73,6 +97,10 @@ v0.1.0 Benchmark SHA-256 `07bb8317c86a919c850a35717824b60d241a53327cf954269ac661
 The v0.2.0 release benchmark adds two scenarios. The first cancels a task after its receiver has applied a write, reopens the journal, reconciles the receipt and replays a committed child delegation. The second compacts the parent, roundtrips the complete tree through an archive and checks the restored state, trace spans and schema bundle.
 
 v0.2.0 Benchmark SHA-256 `3e2578dc71aed111616fda38bd80b40e741ef0e0fa59a64d1798e217e4c9f0ed`
+
+The v1.0.0 benchmark runs ten scenarios. Scenario 9 exercises simultaneous ownership claims, takeover at expiry and rejection of a stale writer. Scenario 10 verifies three virtual-time dispatches at 0, 2 and 5 seconds and checks that a rejected or ambiguous plain write executes once.
+
+v1.0.0 Benchmark SHA-256 `349d08d173dda0ce23338d36864fece9209531fc973274bfa254ba43a299a09b`
 
 ```sh
 python benchmarks/run_bench.py --check

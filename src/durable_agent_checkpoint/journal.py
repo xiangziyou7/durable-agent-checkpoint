@@ -2,9 +2,11 @@
 
 import json
 import sqlite3
+import time
 import zlib
 from collections.abc import Iterator
 from contextlib import contextmanager
+from copy import copy
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
@@ -17,6 +19,7 @@ from ._core import (
     canonical_json,
     sha256_canonical,
 )
+from .lease import LEASE_SCHEMA, LeaseClock, StaleLeaseError, WorkerLease
 
 GENESIS = "0" * 64
 
@@ -94,17 +97,29 @@ CREATE INDEX IF NOT EXISTS branch_history ON entries(run_id, branch_id, seq);
 class ExecutionJournal:
     """Use one connection per worker thread. BEGIN IMMEDIATE serializes writers."""
 
-    def __init__(self, path: str | Path = ":memory:", *, readonly: bool = False):
+    def __init__(
+        self,
+        path: str | Path = ":memory:",
+        *,
+        readonly: bool = False,
+        lease: WorkerLease | None = None,
+        clock: LeaseClock = time.monotonic,
+    ):
         target = Path(path).resolve().as_uri() + "?mode=ro" if readonly else str(path)
         self._db = sqlite3.connect(target, uri=readonly, isolation_level=None, timeout=30)
         try:
+            self.clock = clock
+            self._lease = lease
+            self._ancestor_leases: tuple[WorkerLease, ...] = ()
+            # Bound runner views share the connection and the outer transaction's commit checks.
+            self._commit_leases: set[WorkerLease] = set()
             self._cached_prefix: tuple[bytes, list[JournalEntry]] | None = None
             self._db.row_factory = sqlite3.Row
             self._db.execute("PRAGMA foreign_keys=ON")
             if not readonly:
                 self._db.execute("PRAGMA journal_mode=WAL")
                 self._db.execute("PRAGMA synchronous=FULL")
-                self._db.executescript(_SCHEMA)
+                self._db.executescript(_SCHEMA + LEASE_SCHEMA)
             self._has_prefixes = bool(
                 self._db.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='prefixes'"
@@ -128,6 +143,47 @@ class ExecutionJournal:
     def close(self) -> None:
         self._db.close()
 
+    def _bound(self, lease: WorkerLease | None) -> Self:
+        if lease is None or lease == self._lease:
+            return self
+        if self._lease is not None:
+            raise StaleLeaseError("journal is already bound to another lease")
+        view = copy(self)
+        view._lease = lease
+        return view
+
+    def _for_subrun(self, lease: WorkerLease | None) -> Self:
+        if self._lease is None and lease is None:
+            return self
+        child = copy(self)
+        if self._lease is not None:
+            child._ancestor_leases = (*self._ancestor_leases, self._lease)
+        child._lease = lease
+        return child
+
+    def _validate_lease(self, lease: WorkerLease, now: float) -> None:
+        row = self._db.execute(
+            "SELECT 1 FROM worker_leases WHERE run_id=? AND worker_id=? AND fencing_token=? "
+            "AND released=0 AND expires_at>?",
+            (lease.run_id, lease.worker_id, lease.fencing_token, now),
+        ).fetchone()
+        if not row:
+            raise StaleLeaseError(f"stale or expired lease for {lease.run_id!r}")
+
+    def _check_worker(self, run_id: str) -> None:
+        for ancestor in self._ancestor_leases:
+            self._validate_lease(ancestor, self.clock())
+            if self._db.in_transaction:
+                self._commit_leases.add(ancestor)
+        if self._lease is not None:
+            if self._lease.run_id != run_id:
+                raise StaleLeaseError("lease belongs to a different run")
+            self._validate_lease(self._lease, self.clock())
+            if self._db.in_transaction:
+                self._commit_leases.add(self._lease)
+        elif self._db.execute("SELECT 1 FROM worker_leases WHERE run_id=?", (run_id,)).fetchone():
+            raise StaleLeaseError(f"run {run_id!r} requires a worker lease")
+
     def require_dispatch_boundary(self) -> None:
         if self._db.in_transaction:
             raise RuntimeError("tool dispatch requires independent durable transactions")
@@ -148,10 +204,14 @@ class ExecutionJournal:
         self._db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
         try:
             yield
+            for lease in self._commit_leases:
+                self._validate_lease(lease, self.clock())
             self._db.commit()
         except BaseException:
             self._db.rollback()
             raise
+        finally:
+            self._commit_leases.clear()
 
     @contextmanager
     def _atomic_write(self) -> Iterator[None]:
@@ -172,7 +232,9 @@ class ExecutionJournal:
     def start(self, run_id: str) -> None:
         if not run_id:
             raise ValueError("empty run identifier")
-        self._db.execute("INSERT OR IGNORE INTO heads VALUES (?, 0, ?)", (run_id, GENESIS))
+        with self.transaction():
+            self._check_worker(run_id)
+            self._db.execute("INSERT OR IGNORE INTO heads VALUES (?, 0, ?)", (run_id, GENESIS))
 
     def head(self, run_id: str) -> tuple[int, str]:
         row = self._db.execute("SELECT seq,digest FROM heads WHERE run_id=?", (run_id,)).fetchone()

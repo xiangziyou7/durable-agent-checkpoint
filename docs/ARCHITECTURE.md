@@ -1,5 +1,27 @@
 # Durable execution and recovery
 
+## Worker leases in v1.0.0
+
+Each run that opts into leasing owns one row in `worker_leases`. Acquisition takes SQLite's writer lock before reading the current owner, deadline and generation. An unexpired lease rejects a different worker. Every successful acquisition increments the persistent integer, including reacquisition by the same worker. Renewal validates the owner and generation and updates the deadline. Release retains the row and generation. At exact equality with the deadline, the lease has expired.
+
+Suppose A holds token **n** and B acquires **n + 1**. SQLite serializes the two writers. If A commits first, its write precedes B's takeover. If B acquires first, A's transaction observes the newer token and raises `StaleLeaseError`. A guarded journal validates the run, owner, generation and stored deadline while holding the write lock, and checks expiry again just before the outer transaction commits. A failed check rolls back staged events and the head update together. After enrollment, an uncredentialed connection also fails closed for that run. Read-only inspection remains available. Runner views share the connection's transaction checks and retain their own credentials. Delegation checks the parent lease on child writes and accepts a separate `child_lease` for an enrolled child.
+
+Use one worker identity per process and renew before the deadline. All connections to a database must use a shared monotonic time domain. The default is the host's `time.monotonic`. Lease deadlines and pending retry deadlines are meaningful within that clock epoch. For recovery across host reboots or migration, supply a clock with a stable epoch across those transitions. Restore archives into a fresh journal and acquire fresh leases there. Lease ownership stays local to the database. A tool call already in flight can finish after its worker loses the lease. A receiver that needs to fence physical mutations must validate the token at its own write boundary or enforce its idempotency contract.
+
+## Retryability matrix
+
+| Receiver outcome | Read | Keyed write | Plain write |
+| --- | --- | --- | --- |
+| Configured transient exception | Retry within budget | Look up the receipt, then reapply with the same key if needed | Raise `IndeterminateEffect` |
+| `ToolRejected` | Record failure and roll back | Record failure and roll back | Record failure and roll back |
+| `ReplayDivergenceError` or `IndeterminateEffect` from a policy-enabled receiver | Stop | Stop | Stop |
+| Other unlisted receiver exception | Record failure | Retain unresolved intent | Retain unresolved intent |
+| Cancellation or process death | Resume from durable intent within budget | Reconcile the receipt and remaining budget | Require independent confirmation |
+
+Retries are opt-in. A failure of attempt **i** schedules a delay of `min(max_delay_seconds, initial_delay_seconds * backoff_multiplier ** (i - 1))`. With an integer seed, 52 bits of SHA-256 over the canonical pair `[seed, i]` scale the delay by a factor in `[0.5, 1)`. Each attempt writes a hash-linked `@retry/<step>` event before receiver dispatch. A transient failure adds the error, delay and next eligible time. A permanent ambiguous outcome leaves a `@retry-stop/<step>` marker. Archive and compaction preserve these events. The policy fingerprint binds limits, timing, seed and exception classes. Policy JSON represents classes by qualified name. Built-in exceptions and `TransientStepError` can be decoded directly. Supply application-defined classes as Python types.
+
+After interruption, resume waits the remaining delay and counts already claimed attempts toward `max_attempts`. Exhaustion raises `RetryExhaustedError`. A keyed receiver can still supply a receipt for an interrupted final attempt. Provide a synchronous sleep hook to the synchronous runner, or a synchronous or awaitable hook to the asynchronous runner. The production defaults are `time.sleep` and `asyncio.sleep` respectively.
+
 ## Dispatch and receipt
 
 A logical step is identified by its run, branch and step key. The dispatch key also binds the stable tool name and canonical arguments. A separate input digest binds the plain or keyed calling convention. The runner checks this contract and the effect kind on replay, including inherited branch results. Canonical JSON sorts object keys, escapes Unicode, preserves numeric types and rejects non-finite numbers.
@@ -53,6 +75,6 @@ Import validates canonical bytes, manifest, all chains and tree linkage in a sta
 
 ## Portable artifacts
 
-`write_schema_bundle` writes the six Pydantic artifact contracts as Draft 2020-12 schemas and an `index.json` mapping filenames to SHA-256 digests of the complete files, including their final LF.
+`write_schema_bundle` and `dac export-schemas` write eight Draft 2020-12 schemas in v1.0.0, including `WorkerLease` and `RetryPolicy`. The canonical UTF-8 `index.json` maps filenames to SHA-256 digests of the complete files, including their final LF. Select `version="0.2.0"` or CLI option `--version 0.2.0` for the original six contracts. The in-memory API `export_artifact_schemas()` retains its six-contract default for existing callers. Pass `version="1.0.0"` to retrieve all eight.
 
 `export_run_otlp(journal, run_id, base_time_ns=...)` returns OTLP/JSON resource spans. One trace contains a run span and an event span for each sequence. Event links identify branch predecessors. Attributes distinguish retries, compensation, branch control and ordinary steps. Repeated unreceipted running intents identify observed retries. Older journals only expose the events they recorded. IDs derive from the run and sequence. Synthetic nanosecond intervals derive from the supplied base and sequence order. They encode ordering and carry no measurement of wall-clock latency.

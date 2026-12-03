@@ -1,5 +1,6 @@
 """Cooperative dispatch with the same durable claim and receipt as the sync runner."""
 
+import asyncio
 import inspect
 from collections.abc import Generator
 from typing import Any
@@ -7,6 +8,7 @@ from typing import Any
 from ._core import BranchConflict, SideEffectKind, StepFailed, StepStatus
 from .executor import DurableAgentRunner
 from .idempotency import Tool
+from .retry import RetryPolicy
 
 
 async def _drive(operation: Generator[object, Any, Any]) -> Any:
@@ -36,6 +38,7 @@ class AsyncDurableAgentRunner(DurableAgentRunner):
         kind: SideEffectKind = SideEffectKind.READ_ONLY,
         compensate: Tool | None = None,
         tool_name: str | None = None,
+        retry_policy: RetryPolicy | None = None,
     ) -> Any:
         kind = SideEffectKind(kind)
         preflight, inherited = self._step_checks(step_key, args, kind, compensate)
@@ -51,6 +54,8 @@ class AsyncDurableAgentRunner(DurableAgentRunner):
                     preflight,
                     inherited,
                     tool_name,
+                    retry_policy,
+                    asyncio.sleep,
                 )
             )
         except StepFailed:
@@ -80,5 +85,6 @@ class AsyncDurableAgentRunner(DurableAgentRunner):
                     StepStatus.COMPENSATED,
                     lambda: None,
                     lambda: None,
+                    default_sleep=asyncio.sleep,
                 )
             )

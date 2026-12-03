@@ -35,7 +35,9 @@ from .idempotency import (
     ToolReceipt,
 )
 from .journal import ChainVerificationReport, ExecutionJournal, JournalEntry, StateSnapshot
+from .lease import FakeClock, LeaseClock, LeaseHeldError, LeaseManager, StaleLeaseError, WorkerLease
 from .otlp import export_run_otlp
+from .retry import RetryAttempt, RetryExhaustedError, RetryPolicy, TransientStepError
 from .schemas import export_artifact_schemas, write_schema_bundle
 from .subruns import SubRunLink, SubRunTreeReport, spawn_subrun, verify_subrun_tree
 from .verifier import (
@@ -46,7 +48,7 @@ from .verifier import (
     VerificationReport,
 )
 
-__version__ = "0.2.0"
+__version__ = "1.0.0"
 
 __all__ = [
     "AsyncDurableAgentRunner",
@@ -62,17 +64,25 @@ __all__ = [
     "EffectAudit",
     "ExecutionCounts",
     "ExecutionJournal",
+    "FakeClock",
     "IdempotencyKey",
     "IndeterminateEffect",
     "InjectedCrash",
     "IntegrityError",
     "JournalEntry",
     "KeyedTool",
+    "LeaseClock",
+    "LeaseHeldError",
+    "LeaseManager",
     "RecoveryVerifier",
     "ReplayDivergenceError",
+    "RetryAttempt",
+    "RetryExhaustedError",
+    "RetryPolicy",
     "RunArchiveManifest",
     "SideEffectKind",
     "SideEffectLedger",
+    "StaleLeaseError",
     "StateSnapshot",
     "StepFailed",
     "StepStatus",
@@ -80,9 +90,11 @@ __all__ = [
     "SubRunTreeReport",
     "ToolReceipt",
     "ToolRejected",
+    "TransientStepError",
     "VerificationCase",
     "VerificationError",
     "VerificationReport",
+    "WorkerLease",
     "__version__",
     "canonical_json",
     "compact_run",

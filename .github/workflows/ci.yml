@@ -15,11 +15,18 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
+      - run: python -m pip install .
       - run: python -m pip install ".[dev]"
-      - run: python -m pytest -q
+      - run: python -m pytest -q --junitxml=test-results.xml
+      - name: Check conformance coverage
+        run: >-
+          python -c "from xml.etree import ElementTree as ET;
+          cases = ET.parse('test-results.xml').findall('.//testcase');
+          assert len(cases) >= 750 and all(case.find('skipped') is None for case in cases)"
       - run: ruff check src tests benchmarks
       - run: mypy --strict src
       - run: python benchmarks/run_bench.py --check
+      - run: dac benchmark --check
       - run: dac export-schemas --out-dir schemas
       - uses: ./
       - run: dac report --from-benchmark --out audit.html

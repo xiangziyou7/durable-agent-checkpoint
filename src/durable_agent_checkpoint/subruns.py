@@ -19,6 +19,7 @@ from ._core import (
 from .executor import DurableAgentRunner
 from .idempotency import KeyedTool, Tool, ToolReceipt
 from .journal import ExecutionJournal, JournalEntry
+from .lease import WorkerLease
 
 
 class SubRunLink(CheckpointModel):
@@ -76,9 +77,11 @@ def spawn_subrun(
     child_run_id: str | None = None,
     child_idempotency_key: str | None = None,
     compensate: Tool | None = None,
+    child_lease: WorkerLease | None = None,
 ) -> Any:
     """Run a child workflow as a keyed parent step and return its terminal JSON result."""
     j = parent.journal
+    child_journal = j._for_subrun(child_lease)
     j.require_dispatch_boundary()
     identity = [parent.run_id, parent.branch_id, step_key]
     key = child_idempotency_key if child_idempotency_key is not None else sha256_canonical(identity)
@@ -119,12 +122,20 @@ def spawn_subrun(
                 try:
                     j.head(child_id)
                 except KeyError:
-                    j.start(child_id)
+                    child_journal.start(child_id)
                 else:
                     raise BranchConflict("child run already belongs to another workflow")
                 parent._control(edge, link.model_dump())
-                j.append(child_id, "main", "@parent", output_json=canonical_json(link.model_dump()))
-        child = DurableAgentRunner(j, child_id, injector=parent.ledger.injector)
+                child_journal.append(
+                    child_id, "main", "@parent", output_json=canonical_json(link.model_dump())
+                )
+        child = DurableAgentRunner(
+            child_journal,
+            child_id,
+            injector=parent.ledger.injector,
+            retry_policy=parent.ledger.retry_policy,
+            sleep=parent.ledger.sleep,
+        )
         if child._last("@failed"):
             child.rollback()
             raise ToolRejected("child workflow failed and rolled back")
@@ -139,7 +150,7 @@ def spawn_subrun(
         except Exception as exc:
             with j.transaction():
                 if not child._last("@failed"):
-                    j.append(
+                    child_journal.append(
                         child_id,
                         "main",
                         "@failed",
@@ -156,7 +167,7 @@ def spawn_subrun(
                 return result.output
             child._open()
             child._settled()
-            terminal = j.append(child_id, "main", "@result", output_json=output)
+            terminal = child_journal.append(child_id, "main", "@result", output_json=output)
             parent._control(
                 "@receipt/" + step_key,
                 {

@@ -8,11 +8,12 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, TextIO
 
-from ._benchmark import RELEASE_SHA256, run_benchmarks
+from ._benchmark import V1_SHA256, run_benchmarks
 from ._core import CheckpointError, canonical_json
 from .archive import _restore, _validated_archive, export_run_archive
 from .html_report import render_report
 from .journal import ExecutionJournal
+from .lease import LeaseManager, WorkerLease
 from .otlp import export_run_otlp
 from .schemas import write_schema_bundle
 from .subruns import verify_subrun_tree
@@ -23,6 +24,7 @@ def main(argv: Sequence[str] | None = None, *, stdout: TextIO | None = None) -> 
     subs = parser.add_subparsers(dest="command", required=True)
     schemas = subs.add_parser("export-schemas")
     schemas.add_argument("--out-dir", type=Path, required=True)
+    schemas.add_argument("--version", choices=("0.2.0", "1.0.0"), default="1.0.0")
     restore = subs.add_parser("import-archive")
     restore.add_argument("--db", type=Path, required=True)
     restore.add_argument("--input", type=Path, required=True)
@@ -35,6 +37,8 @@ def main(argv: Sequence[str] | None = None, *, stdout: TextIO | None = None) -> 
         "verify-tree",
         "export-archive",
         "export-otlp",
+        "leases",
+        "release-lease",
     ):
         sub = subs.add_parser(name)
         if name == "report":
@@ -54,13 +58,29 @@ def main(argv: Sequence[str] | None = None, *, stdout: TextIO | None = None) -> 
                 sub.add_argument("--run-a", required=True)
                 sub.add_argument("--run-b", required=True)
             else:
-                sub.add_argument("--run-id", required=True)
+                sub.add_argument("--run-id", required=name != "leases")
+            if name == "release-lease":
+                sub.add_argument("--worker-id", required=True)
+                sub.add_argument("--token", type=int, required=True)
     args = parser.parse_args(argv)
     rc = 0
     try:
         result: dict[str, Any]
         if args.command == "export-schemas":
-            write_schema_bundle(args.out_dir)
+            write_schema_bundle(args.out_dir, version=args.version)
+            return 0
+        if args.command == "release-lease":
+            if not args.db.is_file():
+                raise ValueError("journal does not exist")
+            with LeaseManager(args.db) as manager:
+                manager.release(
+                    WorkerLease(
+                        run_id=args.run_id,
+                        worker_id=args.worker_id,
+                        fencing_token=args.token,
+                        expires_at=0,
+                    )
+                )
             return 0
         if args.command == "import-archive":
             with (
@@ -70,11 +90,11 @@ def main(argv: Sequence[str] | None = None, *, stdout: TextIO | None = None) -> 
                 _restore(target, stage, manifest)
             return 0
         if args.command in ("benchmark", "report"):
-            result = run_benchmarks(include_v02=True)
+            result = run_benchmarks(include_v1=True)
             if args.command == "report":
                 args.out.write_bytes(render_report(result).encode("utf-8"))
                 return 0
-            if args.check and result["sha256"] != RELEASE_SHA256:
+            if args.check and result["sha256"] != V1_SHA256:
                 rc = 1
             if not args.json:
                 print(result["sha256"], file=stdout)
@@ -89,7 +109,9 @@ def main(argv: Sequence[str] | None = None, *, stdout: TextIO | None = None) -> 
                     spans = export_run_otlp(j, args.run_id, base_time_ns=args.base_time_ns)
                     args.out.write_bytes((canonical_json(spans) + "\n").encode("utf-8"))
                     return 0
-                if args.command == "verify-tree":
+                if args.command == "leases":
+                    result = {"leases": LeaseManager(j).inspect(args.run_id)}
+                elif args.command == "verify-tree":
                     tree = verify_subrun_tree(j, args.run_id)
                     result = tree.model_dump(mode="json")
                     rc = int(not tree.valid)

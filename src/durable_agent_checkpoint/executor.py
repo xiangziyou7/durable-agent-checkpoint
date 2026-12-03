@@ -14,6 +14,8 @@ from ._core import (
 )
 from .idempotency import CrashInjector, SideEffectLedger, Tool
 from .journal import ExecutionJournal, JournalEntry
+from .lease import WorkerLease
+from .retry import RetryPolicy
 
 
 class DurableAgentRunner:
@@ -24,11 +26,16 @@ class DurableAgentRunner:
         branch_id: str = "main",
         *,
         injector: CrashInjector | None = None,
+        lease: WorkerLease | None = None,
+        retry_policy: RetryPolicy | None = None,
+        sleep: Callable[[float], object] | None = None,
     ):
-        self.journal = journal
+        self.journal = journal._bound(lease)
         self.run_id = run_id
         self.branch_id = branch_id
-        self.ledger = SideEffectLedger(journal, run_id, injector)
+        self.ledger = SideEffectLedger(
+            self.journal, run_id, injector, retry_policy=retry_policy, sleep=sleep
+        )
         self._compensators: dict[tuple[str, str], Tool] = {}
         self.journal.start(run_id)
         if branch_id != "main" and self._last("@fork") is None:
@@ -91,6 +98,7 @@ class DurableAgentRunner:
         kind: SideEffectKind = SideEffectKind.READ_ONLY,
         compensate: Tool | None = None,
         tool_name: str | None = None,
+        retry_policy: RetryPolicy | None = None,
     ) -> Any:
         kind = SideEffectKind(kind)
         preflight, inherited = self._step_checks(step_key, args, kind, compensate)
@@ -105,6 +113,7 @@ class DurableAgentRunner:
                 preflight,
                 inherited,
                 tool_name,
+                retry_policy,
             )
         except StepFailed:
             self.rollback()

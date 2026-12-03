@@ -1,6 +1,7 @@
 """Persist dispatch intent before crossing the tool boundary and receipt before commit."""
 
 import json
+import time
 from collections.abc import Awaitable, Callable, Generator
 from dataclasses import dataclass
 from enum import StrEnum
@@ -18,6 +19,8 @@ from ._core import (
     sha256_canonical,
 )
 from .journal import ExecutionJournal, JournalEntry
+from .lease import StaleLeaseError
+from .retry import RetryAttempt, RetryExhaustedError, RetryPolicy
 
 
 class IdempotencyKey(CheckpointModel):
@@ -113,11 +116,19 @@ class ExecutionCounts:
 
 class SideEffectLedger:
     def __init__(
-        self, journal: ExecutionJournal, run_id: str, injector: CrashInjector | None = None
+        self,
+        journal: ExecutionJournal,
+        run_id: str,
+        injector: CrashInjector | None = None,
+        *,
+        retry_policy: RetryPolicy | None = None,
+        sleep: Callable[[float], object] | None = None,
     ):
         self.journal = journal
         self.run_id = run_id
         self.injector = injector
+        self.retry_policy = retry_policy
+        self.sleep = sleep
         self.counts = ExecutionCounts()
         self._record_retries = True
 
@@ -162,9 +173,10 @@ class SideEffectLedger:
         check_open: Callable[[], None],
         inherited: Callable[[], JournalEntry | None],
         tool_name: str | None = None,
+        retry_policy: RetryPolicy | None = None,
     ) -> Any:
         operation = self._operation(
-            branch, step, tool, args, kind, terminal, check_open, inherited, tool_name
+            branch, step, tool, args, kind, terminal, check_open, inherited, tool_name, retry_policy
         )
         try:
             value = next(operation)
@@ -184,6 +196,8 @@ class SideEffectLedger:
         check_open: Callable[[], None],
         inherited: Callable[[], JournalEntry | None],
         tool_name: str | None = None,
+        retry_policy: RetryPolicy | None = None,
+        default_sleep: Callable[[float], object] = time.sleep,
     ) -> Generator[object, Any, Any]:
         self.journal.require_dispatch_boundary()
         name = tool_name or (
@@ -197,6 +211,7 @@ class SideEffectLedger:
             self.run_id, branch, step, name, detached, keyed=isinstance(tool, KeyedTool)
         )
         j = self.journal
+        policy = retry_policy or self.retry_policy
 
         def record(
             status: StepStatus, output: str | None = None, error: str | None = None
@@ -218,6 +233,7 @@ class SideEffectLedger:
                 self.injector.visit(branch, step, phase)
 
         with j.transaction():
+            j._check_worker(self.run_id)
             last = j.latest(self.run_id, branch, step) or inherited()
             if last is not None:
                 if last.input_sha256 != key.input_sha256 or last.kind != kind:
@@ -226,7 +242,13 @@ class SideEffectLedger:
                     self.counts.replay_hits += 1
                     return last.output
                 if last.status == StepStatus.FAILED:
+                    if last.error_code == "RetryExhaustedError" and j.latest(
+                        self.run_id, branch, "@retry/" + step
+                    ):
+                        raise RetryExhaustedError(step)
                     raise StepFailed(last.error_code)
+                if policy is None and j.latest(self.run_id, branch, "@retry/" + step):
+                    raise ReplayDivergenceError("resume requires the original retry policy")
             check_open()
             hit(CrashPhase.BEFORE_STEP)
             if last is None:
@@ -235,6 +257,7 @@ class SideEffectLedger:
         # Claim in a separate durable transaction. A worker seeing RUNNING cannot
         # safely redispatch an opaque write, even if the previous worker disappeared.
         with j.transaction():
+            j._check_worker(self.run_id)
             current = j.latest(self.run_id, branch, step)
             assert current is not None
             if current.status == terminal:
@@ -250,40 +273,63 @@ class SideEffectLedger:
                 record(StepStatus.RUNNING)
             elif dispatch and kind != SideEffectKind.READ_ONLY and not isinstance(tool, KeyedTool):
                 raise IndeterminateEffect(f"unconfirmed dispatch: {step} ({key.value})")
-            elif recovering and self._record_retries:
+            elif recovering and policy is None and self._record_retries:
                 record(StepStatus.RUNNING)
 
         if dispatch:
             hit(CrashPhase.AFTER_INTENT)
-            receipt = (
-                (yield tool.lookup(key.value))
-                if recovering and isinstance(tool, KeyedTool) and tool.lookup
-                else None
-            )
+            j._check_worker(self.run_id)
+            if policy is not None:
+                result = yield from self._retry_dispatch(
+                    branch,
+                    step,
+                    tool,
+                    detached,
+                    kind,
+                    key,
+                    recovering,
+                    policy,
+                    self.sleep or default_sleep,
+                    record,
+                )
+            else:
+                receipt = (
+                    (yield tool.lookup(key.value))
+                    if recovering and isinstance(tool, KeyedTool) and tool.lookup
+                    else None
+                )
             try:
-                if receipt is not None:
-                    result = receipt.output
-                    self.counts.replay_hits += 1
-                else:
-                    self.counts.fresh_executions += 1
-                    result = yield (
-                        tool.apply(key.value, detached)
-                        if isinstance(tool, KeyedTool)
-                        else tool(**detached)
-                    )
+                if policy is None:
+                    if receipt is not None:
+                        result = receipt.output
+                        self.counts.replay_hits += 1
+                    else:
+                        j._check_worker(self.run_id)
+                        self.counts.fresh_executions += 1
+                        result = yield (
+                            tool.apply(key.value, detached)
+                            if isinstance(tool, KeyedTool)
+                            else tool(**detached)
+                        )
                 hit(CrashPhase.DURING_EXECUTION)
                 encoded = canonical_json(result)
             except Exception as exc:
+                if isinstance(exc, StaleLeaseError):
+                    raise
                 if kind != SideEffectKind.READ_ONLY and not isinstance(exc, ToolRejected):
+                    if policy is not None:
+                        j.append(
+                            self.run_id,
+                            branch,
+                            "@retry-stop/" + step,
+                            error_code="IndeterminateEffect",
+                        )
                     raise IndeterminateEffect(f"unconfirmed result: {step} ({key.value})") from exc
                 with j.transaction():
-                    current = j.latest(self.run_id, branch, step)
-                    assert current is not None
-                    if current.status == terminal or current.output_json is not None:
-                        raise ReplayDivergenceError("tool both succeeded and failed") from exc
-                    record(StepStatus.FAILED, error=type(exc).__name__)
+                    self._record_failure(branch, step, type(exc).__name__, record)
                 raise StepFailed(type(exc).__name__) from exc
             with j.transaction():
+                j._check_worker(self.run_id)
                 current = j.latest(self.run_id, branch, step)
                 assert current is not None
                 if current.status == StepStatus.FAILED or (
@@ -294,9 +340,144 @@ class SideEffectLedger:
                     record(StepStatus.RUNNING, encoded)
         hit(CrashPhase.BEFORE_COMMIT)
         with j.transaction():
+            j._check_worker(self.run_id)
             current = j.latest(self.run_id, branch, step)
             assert current is not None and current.output_json is not None
             if current.status != terminal:
                 current = record(terminal, current.output_json)
         hit(CrashPhase.AFTER_COMMIT)
         return current.output
+
+    def _retry_dispatch(
+        self,
+        branch: str,
+        step: str,
+        tool: Tool,
+        args: dict[str, Any],
+        kind: SideEffectKind,
+        key: IdempotencyKey,
+        recovering: bool,
+        policy: RetryPolicy,
+        sleep: Callable[[float], object],
+        record: Callable[[StepStatus, str | None, str | None], JournalEntry],
+    ) -> Generator[object, Any, Any]:
+        j = self.journal
+        metadata = "@retry/" + step
+        fingerprint = sha256_canonical(policy.model_dump(mode="json"))
+        waited = 0
+
+        def save(attempt: RetryAttempt) -> None:
+            j.append(
+                self.run_id, branch, metadata, output_json=canonical_json(attempt.model_dump())
+            )
+
+        def stop(error: type[ReplayDivergenceError] | type[IndeterminateEffect]) -> None:
+            j.append(self.run_id, branch, "@retry-stop/" + step, error_code=error.__name__)
+
+        while True:
+            with j.transaction():
+                j._check_worker(self.run_id)
+                current = j.latest(self.run_id, branch, step)
+                assert current is not None
+                if current.output_json is not None:
+                    return current.output
+                if current.status == StepStatus.FAILED:
+                    if current.error_code == "RetryExhaustedError":
+                        raise RetryExhaustedError(step)
+                    raise StepFailed(current.error_code)
+                stopped = j.latest(self.run_id, branch, "@retry-stop/" + step)
+                if stopped is not None:
+                    if stopped.error_code == "ReplayDivergenceError":
+                        raise ReplayDivergenceError(step)
+                    raise IndeterminateEffect(f"unconfirmed result: {step} ({key.value})")
+                last = j.latest(self.run_id, branch, metadata)
+                prior = RetryAttempt.model_validate(last.output) if last else None
+                if prior and prior.policy_sha256 != fingerprint:
+                    raise ReplayDivergenceError("retry policy changed")
+                now = j.clock()
+                number = prior.attempt + 1 if prior else 1
+                delay = 0.0
+                if prior and prior.retry_at is not None and waited != prior.attempt:
+                    delay = max(0.0, prior.retry_at - now)
+                if number <= policy.max_attempts and not delay:
+                    attempt = RetryAttempt(
+                        attempt=number, policy_sha256=fingerprint, started_at=now
+                    )
+                    save(attempt)
+            if number > policy.max_attempts:
+                # A final interrupted keyed call may already have succeeded at the receiver.
+                if recovering and isinstance(tool, KeyedTool) and tool.lookup:
+                    confirmed = yield tool.lookup(key.value)
+                    if confirmed is not None:
+                        self.counts.replay_hits += 1
+                        return confirmed.output
+                raise RetryExhaustedError(f"attempt limit reached: {step}")
+            if delay:
+                waited = number - 1
+                yield sleep(delay)
+                continue
+            j._check_worker(self.run_id)
+            try:
+                if recovering and isinstance(tool, KeyedTool) and tool.lookup:
+                    receipt = yield tool.lookup(key.value)
+                    if receipt is not None:
+                        self.counts.replay_hits += 1
+                        return receipt.output
+                j._check_worker(self.run_id)
+                self.counts.fresh_executions += 1
+                detached = json.loads(canonical_json(args))
+                return (
+                    yield (
+                        tool.apply(key.value, detached)
+                        if isinstance(tool, KeyedTool)
+                        else tool(**detached)
+                    )
+                )
+            except StaleLeaseError:
+                raise
+            except ReplayDivergenceError:
+                stop(ReplayDivergenceError)
+                raise
+            except IndeterminateEffect:
+                stop(IndeterminateEffect)
+                raise
+            except Exception as exc:
+                safe = kind == SideEffectKind.READ_ONLY or isinstance(tool, KeyedTool)
+                if not safe or not policy.permits(exc):
+                    if kind != SideEffectKind.READ_ONLY and not isinstance(exc, ToolRejected):
+                        stop(IndeterminateEffect)
+                        raise IndeterminateEffect(
+                            f"unconfirmed result: {step} ({key.value})"
+                        ) from exc
+                    with j.transaction():
+                        self._record_failure(branch, step, type(exc).__name__, record)
+                    raise StepFailed(type(exc).__name__) from exc
+                exhausted = number == policy.max_attempts
+                with j.transaction():
+                    # A late failure cannot rewind a concurrently claimed attempt number.
+                    newest = j.latest(self.run_id, branch, metadata)
+                    assert newest is not None
+                    if newest.output["attempt"] != number:
+                        recovering = True
+                        continue
+                    save(
+                        attempt.failed(exc, j.clock(), 0 if exhausted else policy.delay_for(number))
+                    )
+                    if exhausted and kind == SideEffectKind.READ_ONLY:
+                        self._record_failure(branch, step, "RetryExhaustedError", record)
+                if exhausted:
+                    raise RetryExhaustedError(f"attempt limit reached: {step}") from exc
+                recovering = True
+
+    def _record_failure(
+        self,
+        branch: str,
+        step: str,
+        error: str,
+        record: Callable[[StepStatus, str | None, str | None], JournalEntry],
+    ) -> None:
+        self.journal._check_worker(self.run_id)
+        current = self.journal.latest(self.run_id, branch, step)
+        if current and current.output_json is not None:
+            raise ReplayDivergenceError("tool both succeeded and failed")
+        record(StepStatus.FAILED, None, error)

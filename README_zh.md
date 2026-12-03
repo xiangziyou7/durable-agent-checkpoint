@@ -2,7 +2,7 @@
 
 [English documentation](README.md)
 
-这个库让多步 Agent 在进程崩溃后继续执行，保留每一步的工具回执，并支持撤销推测分支。v0.2.0 使用 Python 3.11+、Pydantic v2 和标准库 SQLite，可离线运行。它与负责评测的 `agent-eval-harness`、负责运行时隔离的 `mcp-sandbox-guard` 配套。
+这个库让多步 Agent 在进程崩溃后继续执行，保留每一步的工具回执，并支持撤销推测分支。v1.0.0 使用 Python 3.11+、Pydantic v2 和标准库 SQLite，可离线运行。它与负责评测的 `agent-eval-harness`、负责运行时隔离的 `mcp-sandbox-guard` 配套。
 
 ## 运行示例
 
@@ -60,6 +60,32 @@ v0.1.0 Benchmark SHA-256 `07bb8317c86a919c850a35717824b60d241a53327cf954269ac661
 v0.2.0 发布基准共有八个场景。新增场景一在接收端完成写入后取消异步任务，重新打开数据库后核对回执，并验证父步骤重放时只使用同一个子运行。新增场景二压缩父运行、导出并导入整棵运行树，再核对状态、OTLP 跨度和六份 JSON Schema。
 
 v0.2.0 Benchmark SHA-256 `3e2578dc71aed111616fda38bd80b40e741ef0e0fa59a64d1798e217e4c9f0ed`
+
+v1.0.0 基准包含十个场景。场景 9 在租约到期时切换工作进程，验证旧进程无法再次派发或提交。场景 10 在虚拟时间第 0、2、5 秒执行三次读取，并验证普通写操作遇到明确拒绝或结果未知时只调用一次。
+
+v1.0.0 Benchmark SHA-256 `349d08d173dda0ce23338d36864fece9209531fc973274bfa254ba43a299a09b`
+
+## 工作进程租约与重试
+
+多个工作进程恢复同一运行时，应使用同一 SQLite 文件和同一时钟基准。首次取得租约后，该运行的后续写入均需有效凭证。每次重新取得租约都会获得更大的令牌。续租保留原令牌，释放后仍保留令牌计数。
+
+```python
+from durable_agent_checkpoint import DurableAgentRunner, ExecutionJournal, LeaseManager, RetryPolicy
+
+with ExecutionJournal("agent.sqlite") as journal:
+    manager = LeaseManager(journal)
+    lease = manager.acquire("order-42", "worker-a", ttl_seconds=30)
+    runner = DurableAgentRunner(journal, "order-42", lease=lease)
+    runner.run_step("quote", int, {}, retry_policy=RetryPolicy(max_attempts=3))
+    manager.release(lease)
+```
+
+可以为执行器或单步配置 `retry_policy`。默认策略只为读取和接收端按键去重的写入重试 `TransientStepError`。每次派发前先持久化尝试次数，重启时传入相同策略即可沿用剩余预算。测试时将同一个 `FakeClock()` 传给 `ExecutionJournal(clock=clock)`，并将 `sleep=clock.advance` 传给执行器。异步执行器也接受可等待的休眠钩子。
+
+```sh
+dac leases --db agent.sqlite --run-id order-42 --json
+dac release-lease --db agent.sqlite --run-id order-42 --worker-id worker-a --token 1
+```
 
 ```sh
 python benchmarks/run_bench.py --check

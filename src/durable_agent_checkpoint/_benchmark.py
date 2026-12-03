@@ -11,9 +11,12 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 from ._core import (
+    IndeterminateEffect,
     ReplayDivergenceError,
     SideEffectKind,
+    StepFailed,
     StepStatus,
+    ToolRejected,
     canonical_json,
     sha256_canonical,
 )
@@ -22,7 +25,9 @@ from .async_executor import AsyncDurableAgentRunner
 from .executor import DurableAgentRunner
 from .idempotency import KeyedTool, ToolReceipt
 from .journal import ExecutionJournal
+from .lease import FakeClock, LeaseHeldError, LeaseManager, StaleLeaseError
 from .otlp import export_run_otlp
+from .retry import RetryPolicy, TransientStepError
 from .schemas import write_schema_bundle
 from .subruns import spawn_subrun, verify_subrun_tree
 from .verifier import EffectAudit, RecoveryVerifier, VerificationCase
@@ -31,6 +36,7 @@ EXPECTED_SHA256 = "07bb8317c86a919c850a35717824b60d241a53327cf954269ac6618ccbff8
 
 
 RELEASE_SHA256 = "3e2578dc71aed111616fda38bd80b40e741ef0e0fa59a64d1798e217e4c9f0ed"
+V1_SHA256 = "349d08d173dda0ce23338d36864fece9209531fc973274bfa254ba43a299a09b"
 
 
 def require(condition: bool, message: str) -> None:
@@ -118,7 +124,7 @@ def receiver_case(
     return VerificationCase(workflow, endpoint.observe)
 
 
-def run_benchmarks(*, include_v02: bool = False) -> dict[str, Any]:
+def run_benchmarks(*, include_v02: bool = False, include_v1: bool = False) -> dict[str, Any]:
     from .cli import main
     from .html_report import render_report
 
@@ -196,12 +202,14 @@ def run_benchmarks(*, include_v02: bool = False) -> dict[str, Any]:
                 "preview_sha256": sha256_canonical(html),
             }
         )
-        if include_v02:
-            scenarios.extend(_release_scenarios(directory))
+        if include_v02 or include_v1:
+            scenarios.extend(_release_scenarios(directory, include_v1))
+        if include_v1:
+            scenarios.extend((_lease_scenario(directory), _retry_scenario()))
         return {**payload, "sha256": sha256_canonical(payload)}
 
 
-def _release_scenarios(directory: Path) -> list[dict[str, Any]]:
+def _release_scenarios(directory: Path, include_v1: bool) -> list[dict[str, Any]]:
     path = directory / "delegation.sqlite"
     receiver = ReceiptStore(directory / "async-receiver.sqlite")
 
@@ -281,9 +289,9 @@ def _release_scenarios(directory: Path) -> list[dict[str, Any]]:
             )
             require(verify_subrun_tree(restored, "parent") == tree, "archive lost descendants")
         schemas = directory / "schemas"
-        index = write_schema_bundle(schemas)
+        index = write_schema_bundle(schemas, version="1.0.0" if include_v1 else "0.2.0")
         require(
-            len(index) == 6
+            len(index) == (8 if include_v1 else 6)
             and all(
                 json.loads((schemas / name).read_bytes())["$schema"].endswith("/2020-12/schema")
                 and hashlib.sha256((schemas / name).read_bytes()).hexdigest() == index[name]
@@ -302,3 +310,86 @@ def _release_scenarios(directory: Path) -> list[dict[str, Any]]:
                 "spans": len(trace["resourceSpans"][0]["scopeSpans"][0]["spans"]),
             },
         ]
+
+
+def _lease_scenario(directory: Path) -> dict[str, Any]:
+    path = directory / "workers.sqlite"
+    clock = FakeClock()
+    with ExecutionJournal(path, clock=clock) as a, ExecutionJournal(path, clock=clock) as b:
+        manager = LeaseManager(a)
+        first = manager.acquire("run", "a", 5)
+        zombie = DurableAgentRunner(a, "run", lease=first)
+        other = LeaseManager(b)
+        try:
+            other.acquire("run", "b", 5)
+        except LeaseHeldError:
+            pass
+        else:
+            raise RuntimeError("overlapping lease granted")
+        clock.advance(5)
+        second = other.acquire("run", "b", 5)
+        owner = DurableAgentRunner(b, "run", lease=second)
+        owner.run_step("winning", int, {})
+        head = b.head("run")
+        try:
+            zombie.run_step("late", int, {})
+        except StaleLeaseError:
+            require(head == b.head("run") and b.verify_chain("run").valid, "stale write escaped")
+        else:
+            raise RuntimeError("stale worker committed")
+        require(second.fencing_token == first.fencing_token + 1, "token did not advance")
+        return {
+            "name": "split-brain-lease-fencing",
+            "first_token": first.fencing_token,
+            "takeover_token": second.fencing_token,
+            "zombie_dispatches": zombie.ledger.counts.fresh_executions,
+            "head_sha256": head[1],
+        }
+
+
+def _retry_scenario() -> dict[str, Any]:
+    clock = FakeClock()
+    observed: list[float] = []
+    policy = RetryPolicy(
+        initial_delay_seconds=2, max_delay_seconds=3, retryable_exceptions=(Exception,)
+    )
+
+    def read() -> int:
+        observed.append(clock())
+        if len(observed) < 3:
+            raise TransientStepError()
+        return 7
+
+    def rejected() -> None:
+        raise ToolRejected()
+
+    def unknown() -> None:
+        raise TransientStepError()
+
+    with ExecutionJournal(clock=clock) as j:
+        r = DurableAgentRunner(j, "read", retry_policy=policy, sleep=clock.advance)
+        require(r.run_step("read", read, {}) == 7 and observed == [0, 2, 5], "backoff changed")
+        stops = []
+        for name, tool, error in (
+            ("rejected", rejected, StepFailed),
+            ("unknown", unknown, IndeterminateEffect),
+        ):
+            writer = DurableAgentRunner(j, name, retry_policy=policy, sleep=clock.advance)
+            try:
+                writer.run_step("write", tool, {}, kind=SideEffectKind.EXTERNAL_MUTATION)
+            except error:
+                require(writer.ledger.counts.fresh_executions == 1, "permanent write repeated")
+                stops.append(error.__name__)
+            else:
+                raise RuntimeError("permanent write failure ignored")
+        metadata = [e.output for e in j.entries("read") if e.step_key == "@retry/read"]
+        require(
+            [a["attempt"] for a in metadata if a["error_code"] is None] == [1, 2, 3],
+            "attempt metadata missing",
+        )
+        return {
+            "name": "deterministic-retry-guards",
+            "dispatch_times": observed,
+            "stopped": stops,
+            "attempts_sha256": sha256_canonical(metadata),
+        }
