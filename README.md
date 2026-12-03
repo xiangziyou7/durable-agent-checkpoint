@@ -1,0 +1,82 @@
+# durable-agent-checkpoint
+
+[中文说明](README_zh.md)
+
+Resume a multi-step agent after a process crash, inspect its history, and undo speculative tool calls. Version 0.1.0 runs offline on Python 3.11+ with Pydantic v2 and SQLite. It provides the durable execution component alongside `agent-eval-harness` for evaluation and `mcp-sandbox-guard` for runtime isolation.
+
+## First run
+
+```sh
+python -m pip install .
+python examples/durable_workflow.py --directory demo
+python examples/durable_workflow.py --directory demo
+dac inspect --db demo/workflow.sqlite --run-id booking --json
+dac verify-chain --db demo/workflow.sqlite --run-id booking
+```
+
+The example uses two SQLite databases. One belongs to the runner and the other to a reservation service. It reserves two seats, speculatively reserves a third and releases the extra seat. Running it again retrieves the committed results. The example exposes both the service's transaction and the runner's replay count.
+
+```python
+from durable_agent_checkpoint import DurableAgentRunner, ExecutionJournal
+
+def plan(quantity: int) -> dict[str, int]:
+    return {"quantity": quantity}
+
+with ExecutionJournal("agent.sqlite") as journal:
+    runner = DurableAgentRunner(journal, "order-42")
+    runner.run_step("plan", plan, {"quantity": 2}, tool_name="plan-v1")
+    snapshot = journal.snapshot("order-42")
+    historical = journal.reconstruct_state("order-42", snapshot.at_seq)
+```
+
+## Tool contract
+
+A step owns its key within a branch. Its input digest covers the stable tool name and keyword arguments. Changing a committed input, name or effect kind raises `ReplayDivergenceError` before dispatch. Choose a versioned tool name when implementation changes affect semantics. Inputs and outputs must be JSON values with string object keys and finite numbers. The wire format sorts keys, escapes Unicode and preserves numeric distinctions such as `1` and `1.0`.
+
+| Durable phase at restart | Runner action |
+| --- | --- |
+| Pending intent | Claim the call and dispatch |
+| Running, outcome unknown, read only | Repeat the read |
+| Running, outcome unknown, keyed write | Query the optional receiver receipt, then invoke with the same key if necessary |
+| Running, outcome unknown, plain write | Raise `IndeterminateEffect` and retain the intent for reconciliation |
+| Running, receipt saved | Commit the saved result |
+| Committed | Return a freshly decoded copy of the result |
+
+The journal also binds the dispatch protocol to the step. Switching an ambiguous plain write to a keyed callback raises a divergence error. If the receiver independently confirms that the plain write succeeded, stage its authoritative result with `runner.ledger.confirm_result(branch, step, idempotency_key=key, output=result)` and resume the original workflow. The dispatch key is available in the journal entry and in the indeterminate-outcome error.
+
+For exactly-once external effects, pass `KeyedTool(name, apply, lookup)`. The receiver must atomically apply the mutation and save the key and canonical result. The optional lookup returns `ToolReceipt(output)` or `None`. Retain receipts for the full replay lifetime. SQLite cannot determine on its own whether another system applied a call before the process died. For a plain callback the runner guarantees at-most-once dispatch. Resolving its ambiguous outcome requires evidence from the receiver. The same contract applies to compensation. `ToolRejected` attests that a failed request had no effect.
+
+`runner.ledger.counts.replay_hits` counts cache and receiver receipt hits. `fresh_executions` counts invocations in this runner session. Physical writes are measured by the independent receiver during verification. Use one journal connection per worker thread, keep local SQLite files on a filesystem that supports SQLite locking, and give the executor ownership of its transaction boundaries.
+
+## Branches and recovery
+
+`child = runner.fork_branch("candidate", at_seq=seq)` pins a committed parent checkpoint. Reads inherit its state. New step keys on the child stay private to its journal view. A speculative write requires a compensator. Real external effects are visible to their receiver until compensation completes. Call `child.commit_branch()` to atomically promote its state. A parent that advanced past the fork causes `BranchConflict`. Call `child.abandon_branch()` to undo the branch-local delta in reverse commit order. Promoted writes transfer to the parent's saga.
+
+Run the same workflow from its entry point after a restart. Use the same run ID, stable step keys and deterministic control flow. Supply compensators again or call `register_compensation` on the originating branch before resuming a rollback. A compensator receives the committed result as the keyword argument `output`. A definitive step failure starts rollback automatically. For an ambiguous mutation, resolve the original dispatch before closing the branch. Each undo has a separate durable key and receipt. Inspect a historical branch using `journal.reconstruct_state(run_id, at_seq, branch_id)`. Snapshots store canonical state and commit references, allowing reconstruction to start at a checkpoint.
+
+Every event includes the previous run-global event digest and the branch predecessor sequence. `verify_chain` checks contiguous sequence numbers, linkage, event and output digests, and the separately stored head. Detecting replacement of the entire database with an older valid copy requires retaining a trusted head digest outside the database.
+
+## Recovery verifier and benchmark
+
+`RecoveryVerifier().verify(factory)` runs a baseline and injects one crash per observed boundary in both forward and undo calls. The factory receives a fresh directory for each schedule and reopens that same directory on resume. Return a `VerificationCase(workflow, observe)`. The observer supplies independently measured application counts and the keys of currently live effects. The verifier checks the state, workflow output, chain, application identities and branch cleanup. Coverage applies to the supplied deterministic workflow and its observed branches.
+
+| Scenario | Crash schedules | Receiver applications per completed run |
+| --- | ---: | ---: |
+| single-crash-recovery | 18 | 2 |
+| saga-rollback | 24 | 4 |
+| branch-isolation | 24 | 4 |
+
+The release also checks hash-chain tampering, replay divergence and the HTML/CLI roundtrip. The six scenarios exclude timings and machine-specific paths from their digest.
+
+Benchmark SHA-256 `07bb8317c86a919c850a35717824b60d241a53327cf954269ac6618ccbff88e9`
+
+```sh
+python benchmarks/run_bench.py --check
+dac benchmark --check --json
+dac report --from-benchmark --out audit.html
+dac replay-diff --db agent.sqlite --run-a order-42 --run-b order-43 --json
+```
+
+The report embeds its SVG and styles. The CLI returns 0 on success, 1 for a failed chain or benchmark digest check and 2 for input or storage errors. Install `.[dev]` to run `python -m pytest -q`, `ruff check src tests benchmarks` and `mypy --strict src`. The composite GitHub Action installs the local release and checks its benchmark. CI runs checks on Linux and Windows for Python 3.11, 3.12 and 3.13.
+
+Licensed under [Apache-2.0](LICENSE).

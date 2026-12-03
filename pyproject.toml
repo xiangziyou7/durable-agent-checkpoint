@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "durable-agent-checkpoint"
+version = "0.1.0"
+description = "Deterministic execution journals, saga rollback and crash-recovery verification"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+dependencies = ["pydantic>=2.7,<3"]
+classifiers = ["Programming Language :: Python :: 3 :: Only", "Typing :: Typed"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff", "mypy>=1.11"]
+
+[project.scripts]
+dac = "durable_agent_checkpoint.cli:main"
+durable-agent-checkpoint = "durable_agent_checkpoint.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+durable_agent_checkpoint = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
