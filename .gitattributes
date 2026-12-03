@@ -1,0 +1,2 @@
+schemas/artifact-schemas-*.json text eol=lf
+benchmarks/expected_results.json text eol=lf

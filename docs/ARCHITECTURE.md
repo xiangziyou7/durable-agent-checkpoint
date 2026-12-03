@@ -78,3 +78,25 @@ Import validates canonical bytes, manifest, all chains and tree linkage in a sta
 `write_schema_bundle` and `dac export-schemas` write eight Draft 2020-12 schemas in v1.0.0, including `WorkerLease` and `RetryPolicy`. The canonical UTF-8 `index.json` maps filenames to SHA-256 digests of the complete files, including their final LF. Select `version="0.2.0"` or CLI option `--version 0.2.0` for the original six contracts. The in-memory API `export_artifact_schemas()` retains its six-contract default for existing callers. Pass `version="1.0.0"` to retrieve all eight.
 
 `export_run_otlp(journal, run_id, base_time_ns=...)` returns OTLP/JSON resource spans. One trace contains a run span and an event span for each sequence. Event links identify branch predecessors. Attributes distinguish retries, compensation, branch control and ordinary steps. Repeated unreceipted running intents identify observed retries. Older journals only expose the events they recorded. IDs derive from the run and sequence. Synthetic nanosecond intervals derive from the supplied base and sequence order. They encode ordering and carry no measurement of wall-clock latency.
+
+## SQLite WAL storage and fencing
+
+`SqliteJournalStore` extends the disk-backed `ExecutionJournal`. Both use the same canonical JSON encoder, SHA-256 chain, compaction anchors and per-run head. A connection enables foreign keys, WAL, full synchronous commits and a 5-second busy timeout. Readers can inspect a consistent snapshot while another process appends. Each worker owns and closes its connection.
+
+The store writes a snapshot event and its queryable snapshot row atomically. A snapshot row carries the branch, sequence, canonical state and digest. A receipt binds a globally unique idempotency key to the run and canonical output. The same receipt can be recorded repeatedly, including a JSON null result. A conflicting result aborts the write. An external receiver must commit its own physical effect and receipt together. The database audit performs SQLite structural and foreign-key checks, verifies run chains against their heads, cross-checks indexed snapshots against the journal and recomputes receipt digests.
+
+Export reads the root and reachable children in one read transaction. Import accepts an open journal, an exported directory or a database path. The destination verifies chains, restores entries and compaction boundaries, indexes snapshot events, verifies receipts and copies lease records in one transaction. A divergent destination head or receipt rolls the import back. The exported database opens in v1.0.0. Live lease deadlines require the original monotonic clock domain. A migrated copy and its source have independent ownership tables after migration.
+
+`SqliteLeaseStore.acquire` serializes competing claims with `BEGIN IMMEDIATE`. Renew and release require the active owner and token. Expiration marks the row released and retains its token high-water mark. The journal validates its bound lease inside the write transaction and again at commit, so a delayed worker cannot publish after expiry. `validate_fencing_token` reports authority at the instant of the read. Pass the lease to the writer for atomic enforcement.
+
+## Deterministic chaos trials
+
+A local `random.Random(seed)` shuffles a deck of the six public `CrashPhase` values. Each draw selects the worker order, input, number of transient read failures and retry jitter seed. With `backend="both"`, adjacent trials execute the same draw on the original file journal and the extended SQLite store. Twelve trials exercise the complete deck on both. A shorter run executes the requested prefix. A single worker recovers under a new lease generation.
+
+Each trial gives its receiver an independent durable database. The runner retries the transient read through `RetryPolicy`, then injects a crash in the keyed write. The trial closes the journal, tries a claim while the lease is active, advances `FakeClock` to expiry and hands the run to the next owner. Each displaced credential attempts a write. The observer counts a rejection only when the token advanced and the head stayed fixed. The final owner reopens the journal and resumes the workflow.
+
+The report compares reconstructed state, physical application counts and live receiver keys with the expected result derived from the trial input. It records the verified chain head, observed retries and rejection counts for each trial. Reports use logical worker IDs and omit wall-clock times and temporary filenames, so identical profiles yield identical canonical JSON bytes.
+
+## Versioned release artifacts
+
+The v1.1.0 schema export adds `ChaosRunReport` and `SqliteAuditReport`. The combined JSON files use sorted canonical keys and one trailing LF. The v1.0.0 tag published individual schemas through its exporter. The combined eight-model baseline in this release reproduces that exporter and pins its exact bytes in the compatibility tests.

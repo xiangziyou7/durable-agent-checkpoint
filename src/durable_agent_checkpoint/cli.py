@@ -8,14 +8,16 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, TextIO
 
-from ._benchmark import V1_SHA256, run_benchmarks
+from ._benchmark import V1_SHA256, V110_SHA256, run_benchmarks, run_release_suite
 from ._core import CheckpointError, canonical_json
 from .archive import _restore, _validated_archive, export_run_archive
+from .chaos import ChaosProfile, run_chaos_soak
 from .html_report import render_report
 from .journal import ExecutionJournal
 from .lease import LeaseManager, WorkerLease
 from .otlp import export_run_otlp
 from .schemas import write_schema_bundle
+from .sqlite_store import SqliteJournalStore
 from .subruns import verify_subrun_tree
 
 
@@ -24,7 +26,16 @@ def main(argv: Sequence[str] | None = None, *, stdout: TextIO | None = None) -> 
     subs = parser.add_subparsers(dest="command", required=True)
     schemas = subs.add_parser("export-schemas")
     schemas.add_argument("--out-dir", type=Path, required=True)
-    schemas.add_argument("--version", choices=("0.2.0", "1.0.0"), default="1.0.0")
+    schemas.add_argument("--version", choices=("0.2.0", "1.0.0", "1.1.0"), default="1.0.0")
+    audit = subs.add_parser("sqlite-verify")
+    audit.add_argument("db", type=Path)
+    audit.add_argument("--json", action="store_true")
+    chaos = subs.add_parser("chaos-soak")
+    chaos.add_argument("--seed", type=int, default=7)
+    chaos.add_argument("--trials", type=int, default=12)
+    chaos.add_argument("--workers", type=int, default=3)
+    chaos.add_argument("--backend", choices=("both", "file", "sqlite"), default="both")
+    chaos.add_argument("--json", action="store_true")
     restore = subs.add_parser("import-archive")
     restore.add_argument("--db", type=Path, required=True)
     restore.add_argument("--input", type=Path, required=True)
@@ -41,6 +52,8 @@ def main(argv: Sequence[str] | None = None, *, stdout: TextIO | None = None) -> 
         "release-lease",
     ):
         sub = subs.add_parser(name)
+        if name in ("benchmark", "report"):
+            sub.add_argument("--version", choices=("1.0.0", "1.1.0"), default="1.0.0")
         if name == "report":
             sub.add_argument("--from-benchmark", action="store_true", required=True)
             sub.add_argument("--out", type=Path, required=True)
@@ -89,12 +102,29 @@ def main(argv: Sequence[str] | None = None, *, stdout: TextIO | None = None) -> 
             ):
                 _restore(target, stage, manifest)
             return 0
-        if args.command in ("benchmark", "report"):
-            result = run_benchmarks(include_v1=True)
+        if args.command == "sqlite-verify":
+            with SqliteJournalStore(args.db, readonly=True) as store:
+                audit_report = store.audit_database()
+            result = audit_report.model_dump(mode="json")
+            rc = int(not audit_report.valid)
+        elif args.command == "chaos-soak":
+            soak = run_chaos_soak(
+                ChaosProfile(
+                    seed=args.seed, trials=args.trials, workers=args.workers, backend=args.backend
+                )
+            )
+            result = soak.model_dump(mode="json")
+            rc = int(not soak.valid)
+        elif args.command in ("benchmark", "report"):
+            result = (
+                run_release_suite() if args.version == "1.1.0" else run_benchmarks(include_v1=True)
+            )
             if args.command == "report":
                 args.out.write_bytes(render_report(result).encode("utf-8"))
                 return 0
-            if args.check and result["sha256"] != V1_SHA256:
+            if args.check and result["sha256"] != (
+                V110_SHA256 if args.version == "1.1.0" else V1_SHA256
+            ):
                 rc = 1
             if not args.json:
                 print(result["sha256"], file=stdout)

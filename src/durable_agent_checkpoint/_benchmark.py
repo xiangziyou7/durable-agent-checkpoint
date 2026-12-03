@@ -17,11 +17,12 @@ from ._core import (
     StepFailed,
     StepStatus,
     ToolRejected,
-    canonical_json,
     sha256_canonical,
 )
+from ._receiver import ReceiptStore
 from .archive import compact_run, export_run_archive, import_run_archive
 from .async_executor import AsyncDurableAgentRunner
+from .chaos import ChaosProfile, run_chaos_soak
 from .executor import DurableAgentRunner
 from .idempotency import KeyedTool, ToolReceipt
 from .journal import ExecutionJournal
@@ -29,61 +30,21 @@ from .lease import FakeClock, LeaseHeldError, LeaseManager, StaleLeaseError
 from .otlp import export_run_otlp
 from .retry import RetryPolicy, TransientStepError
 from .schemas import write_schema_bundle
+from .sqlite_store import SqliteJournalStore
 from .subruns import spawn_subrun, verify_subrun_tree
-from .verifier import EffectAudit, RecoveryVerifier, VerificationCase
+from .verifier import RecoveryVerifier, VerificationCase
 
 EXPECTED_SHA256 = "07bb8317c86a919c850a35717824b60d241a53327cf954269ac6618ccbff88e9"
 
 
 RELEASE_SHA256 = "3e2578dc71aed111616fda38bd80b40e741ef0e0fa59a64d1798e217e4c9f0ed"
 V1_SHA256 = "349d08d173dda0ce23338d36864fece9209531fc973274bfa254ba43a299a09b"
+V110_SHA256 = "a39836960a9292c1b683a6fcf991e6d13abc3e81e8dc62066fc826d7c829c2ab"
 
 
 def require(condition: bool, message: str) -> None:
     if not condition:
         raise RuntimeError(message)
-
-
-class ReceiptStore:
-    """A receiver-owned business table plus an append-only record of physical applications."""
-
-    def __init__(self, path: Path):
-        self.path = path
-        with closing(sqlite3.connect(path)) as db:
-            db.executescript("""
-                CREATE TABLE IF NOT EXISTS receipts (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS applications (key TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS live (key TEXT PRIMARY KEY);
-            """)
-
-    def apply(self, key: str, args: dict[str, Any]) -> object:
-        with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            cached = db.execute("SELECT value FROM receipts WHERE key=?", (key,)).fetchone()
-            if cached:
-                return json.loads(cached[0])
-            if "output" in args:
-                origin = args["output"]["receipt"]
-                changed = db.execute("DELETE FROM live WHERE key=?", (origin,)).rowcount
-                require(changed == 1, "undo target missing")
-                result: object = {"released": origin}
-            else:
-                db.execute("INSERT INTO live VALUES (?)", (key,))
-                result = {"receipt": key, "value": args["value"]}
-            db.execute("INSERT INTO applications VALUES (?)", (key,))
-            db.execute("INSERT INTO receipts VALUES (?,?)", (key, canonical_json(result)))
-            return result
-
-    def observe(self) -> EffectAudit:
-        with closing(sqlite3.connect(self.path)) as db:
-            counts = dict(db.execute("SELECT key,COUNT(*) FROM applications GROUP BY key"))
-            live = tuple(r[0] for r in db.execute("SELECT key FROM live ORDER BY key"))
-        return EffectAudit(applications=counts, live=live)
-
-    def lookup(self, key: str) -> ToolReceipt | None:
-        with closing(sqlite3.connect(self.path)) as db:
-            row = db.execute("SELECT value FROM receipts WHERE key=?", (key,)).fetchone()
-        return ToolReceipt(json.loads(row[0])) if row else None
 
 
 def receiver_case(
@@ -393,3 +354,45 @@ def _retry_scenario() -> dict[str, Any]:
             "stopped": stops,
             "attempts_sha256": sha256_canonical(metadata),
         }
+
+
+def _migration_scenario(directory: Path) -> dict[str, Any]:
+    with SqliteJournalStore(directory / "source.sqlite") as source:
+        source.append_entry("audit", "main", "reserve", output_json="3")
+        snap = source.save_snapshot("audit")
+        source.record_receipt("audit", "reservation", ToolReceipt(3))
+        events = source.load_entries("audit")
+        path = source.export_to_file_journal("audit", directory / "export")
+    with ExecutionJournal(path, readonly=True) as legacy:
+        require(legacy.entries("audit") == events, "legacy read changed exported entries")
+    with SqliteJournalStore(directory / "copy.sqlite") as target:
+        target.import_from_file_journal(path)
+        audit = target.audit_database()
+        require(
+            audit.valid
+            and target.load_entries("audit") == events
+            and target.load_latest_snapshot("audit") == snap
+            and target.lookup_receipt("reservation") == ToolReceipt(3),
+            "migration changed data",
+        )
+        target._db.execute("UPDATE entries SET output_json='4' WHERE seq=1")
+        damaged = target.audit_database()
+        require(not damaged.valid and damaged.runs["audit"].at_seq == 1, "altered output accepted")
+        return {
+            "name": "sqlite_wal_tamper_and_migration",
+            "clean": audit.model_dump(mode="json"),
+            "tampered": damaged.model_dump(mode="json"),
+        }
+
+
+def run_release_suite() -> dict[str, Any]:
+    report = run_benchmarks(include_v1=True)
+    require(report.pop("sha256") == V1_SHA256, "v1.0.0 benchmark changed")
+    with TemporaryDirectory() as tmp:
+        report["scenarios"].append(_migration_scenario(Path(tmp)))
+    chaos = run_chaos_soak(ChaosProfile())
+    require(chaos.valid, "chaos invariant failed")
+    report["scenarios"].append(
+        {"name": "chaos_soak_multi_worker_fencing", **chaos.model_dump(mode="json")}
+    )
+    return {**report, "sha256": sha256_canonical(report)}

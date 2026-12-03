@@ -22,10 +22,12 @@ jobs:
         run: >-
           python -c "from xml.etree import ElementTree as ET;
           cases = ET.parse('test-results.xml').findall('.//testcase');
-          assert len(cases) >= 750 and all(case.find('skipped') is None for case in cases)"
+          assert len(cases) >= 950 and all(case.find('skipped') is None for case in cases)"
       - run: ruff check src tests benchmarks
+      - run: ruff format --check src tests benchmarks
       - run: mypy --strict src
       - run: python benchmarks/run_bench.py --check
+      - run: python benchmarks/run_suite.py --check
       - run: dac benchmark --check
       - run: dac export-schemas --out-dir schemas
       - uses: ./

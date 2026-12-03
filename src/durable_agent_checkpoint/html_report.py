@@ -147,6 +147,10 @@ def render_report(report: dict[str, Any]) -> str:
                     f"Attempts at {scenario['dispatch_times']} seconds. "
                     f"Stopped on {', '.join(scenario['stopped'])}"
                 )
+            elif name == "chaos_soak_multi_worker_fencing":
+                detail = f"{len(scenario['trials'])} trials with seed {scenario['profile']['seed']}"
+            elif name == "sqlite_wal_tamper_and_migration":
+                detail = f"{len(scenario['clean']['runs'])} migrated run checked before and after tampering"
             else:
                 detail = (
                     f"{scenario['spans']} restored spans, {len(scenario['schema_files'])} schemas, "
@@ -155,7 +159,19 @@ def render_report(report: dict[str, Any]) -> str:
             lines.append(f"<tr><td>{escape(name)}</td><td>{escape(detail)}</td></tr>")
         lines.append("</tbody></table>")
         for scenario in scenarios:
-            if scenario["name"] == "replay-divergence" and any(
+            if scenario["name"] == "chaos_soak_multi_worker_fencing":
+                lines.extend(_chaos_matrix(scenario["trials"]))
+                continue
+            elif scenario["name"] == "sqlite_wal_tamper_and_migration":
+                title = "SQLite WAL audit"
+                clean_audit, damaged = scenario["clean"], scenario["tampered"]
+                measures = [
+                    ("Valid migrated runs", sum(r["valid"] for r in clean_audit["runs"].values())),
+                    ("Snapshot rows", clean_audit["snapshots"]),
+                    ("Receipt rows", clean_audit["receipts"]),
+                    ("Detected alterations", len(damaged["errors"])),
+                ]
+            elif scenario["name"] == "replay-divergence" and any(
                 s["name"] == "split-brain-lease-fencing" for s in scenarios
             ):
                 title = "Dispatches before replay rejection"
@@ -203,3 +219,44 @@ def render_report(report: dict[str, Any]) -> str:
             lines.append("</svg>")
         return "\n".join([*lines, "</main></html>", ""])
     return "\n".join([*lines, "</svg></main></html>", ""])
+
+
+def _chaos_matrix(trials: list[dict[str, Any]]) -> list[str]:
+    title = "Chaos soak invariant matrix"
+    lines = [
+        f"<h3>{title}</h3>",
+        f'<svg viewBox="0 0 780 {32 + 26 * len(trials)}" role="img" aria-label="{title}">',
+    ]
+    for x, label in (
+        (4, "Trial / backend / crash phase"),
+        (330, "Duplicates"),
+        (440, "Fenced / expected"),
+        (600, "Chain"),
+        (689, "Oracle"),
+    ):
+        lines.append(f'<text x="{x}" y="18" font-size="14">{label}</text>')
+    for i, trial in enumerate(trials):
+        y = 43 + 26 * i
+        label = escape(f"{trial['trial']} / {trial['backend']} / {trial['phase']}")
+        lines.append(f'<text x="4" y="{y}" font-size="14">{label}</text>')
+        observed, expected = (
+            int(trial["stale_writes_rejected"]),
+            int(trial["expected_stale_writes"]),
+        )
+        duplicates = int(trial["duplicate_side_effects"])
+        for x, value, ok in (
+            (330, str(duplicates), duplicates == 0),
+            (440, f"{observed} / {expected}", observed >= expected),
+            (600, "Pass" if trial["chain_valid"] else "Fail", trial["chain_valid"]),
+            (
+                689,
+                "Pass" if trial["final_state_matches_oracle"] else "Fail",
+                trial["final_state_matches_oracle"],
+            ),
+        ):
+            color = "#176950" if ok else "#963610"
+            lines.append(
+                f'<rect x="{x}" y="{y - 16}" width="74" height="21" fill="{color}"/>'
+                f'<text x="{x + 37}" y="{y}" text-anchor="middle" fill="white">{value}</text>'
+            )
+    return [*lines, "</svg>"]

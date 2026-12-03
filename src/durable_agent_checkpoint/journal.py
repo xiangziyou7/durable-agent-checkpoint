@@ -97,6 +97,8 @@ CREATE INDEX IF NOT EXISTS branch_history ON entries(run_id, branch_id, seq);
 class ExecutionJournal:
     """Use one connection per worker thread. BEGIN IMMEDIATE serializes writers."""
 
+    _timeout_seconds = 30
+
     def __init__(
         self,
         path: str | Path = ":memory:",
@@ -106,7 +108,9 @@ class ExecutionJournal:
         clock: LeaseClock = time.monotonic,
     ):
         target = Path(path).resolve().as_uri() + "?mode=ro" if readonly else str(path)
-        self._db = sqlite3.connect(target, uri=readonly, isolation_level=None, timeout=30)
+        self._db = sqlite3.connect(
+            target, uri=readonly, isolation_level=None, timeout=self._timeout_seconds
+        )
         try:
             self.clock = clock
             self._lease = lease
@@ -117,7 +121,7 @@ class ExecutionJournal:
             self._db.row_factory = sqlite3.Row
             self._db.execute("PRAGMA foreign_keys=ON")
             if not readonly:
-                self._db.execute("PRAGMA journal_mode=WAL")
+                self._enable_wal()
                 self._db.execute("PRAGMA synchronous=FULL")
                 self._db.executescript(_SCHEMA + LEASE_SCHEMA)
             self._has_prefixes = bool(
@@ -128,6 +132,9 @@ class ExecutionJournal:
         except BaseException:
             self.close()
             raise
+
+    def _enable_wal(self) -> None:
+        self._db.execute("PRAGMA journal_mode=WAL")
 
     def check_output_path(self, path: Path) -> None:
         database = self._db.execute("PRAGMA database_list").fetchone()[2]

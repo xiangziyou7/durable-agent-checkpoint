@@ -182,7 +182,14 @@ def _validated_archive(path: Path) -> Iterator[tuple[ExecutionJournal, RunArchiv
         try:
             with stage.transaction():
                 manifest = _validate_stream(stage, path)
-        except (ValueError, KeyError, TypeError, sqlite3.Error, OverflowError, RecursionError) as exc:
+        except (
+            ValueError,
+            KeyError,
+            TypeError,
+            sqlite3.Error,
+            OverflowError,
+            RecursionError,
+        ) as exc:
             raise IntegrityError("invalid archive contents") from exc
         yield stage, manifest
 
@@ -190,8 +197,14 @@ def _validated_archive(path: Path) -> Iterator[tuple[ExecutionJournal, RunArchiv
 def _restore(
     journal: ExecutionJournal, stage: ExecutionJournal, manifest: RunArchiveManifest
 ) -> None:
+    _restore_runs(journal, stage, manifest.heads)
+
+
+def _restore_runs(
+    journal: ExecutionJournal, stage: ExecutionJournal, heads: dict[str, ArchiveHead]
+) -> None:
     with journal._atomic_write():
-        for run, head in manifest.heads.items():
+        for run, head in heads.items():
             try:
                 existing = journal.head(run)
             except KeyError:

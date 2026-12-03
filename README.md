@@ -1,8 +1,39 @@
 # durable-agent-checkpoint
 
-[中文说明](README_zh.md)
+[中文说明](README.zh-CN.md)
 
-Resume a multi-step agent after a process crash, inspect its history, and undo speculative tool calls. Version 1.0.0 runs offline on Python 3.11+ with Pydantic v2 and SQLite. It provides the durable execution component alongside `agent-eval-harness` for evaluation and `mcp-sandbox-guard` for runtime isolation.
+Resume a multi-step agent after a process crash, inspect its history, and undo speculative tool calls. Version 1.1.0 runs offline on Python 3.11+ with Pydantic v2 and SQLite. It provides the durable execution component alongside `agent-eval-harness` for evaluation and `mcp-sandbox-guard` for runtime isolation.
+
+## SQLite stores and repeatable chaos trials
+
+Open a separate connection in each worker. Supply the acquired lease to guard journal, snapshot and receipt writes in the same database.
+
+```python
+from durable_agent_checkpoint import SqliteJournalStore, SqliteLeaseStore, ToolReceipt
+
+with SqliteLeaseStore("orders.sqlite") as leases:
+    lease = leases.acquire("order-42", "worker-a", 30)
+    try:
+        with SqliteJournalStore("orders.sqlite", lease=lease) as store:
+            with store.transaction():
+                store.append_entry("order-42", "main", "total", output_json="42")
+                store.record_receipt("order-42", "order-42/total", ToolReceipt(42))
+                store.save_snapshot("order-42")
+    finally:
+        leases.release(lease)
+```
+
+```sh
+dac sqlite-verify orders.sqlite --json
+dac chaos-soak --seed 7 --trials 12 --workers 3 --backend both --json
+python benchmarks/run_suite.py --check
+dac report --from-benchmark --version 1.1.0 --out audit.html
+dac export-schemas --version 1.1.0 --out-dir contracts
+```
+
+The twelve-trial default covers each of the six crash phases on both storage interfaces. Paired trials use the same worker order, injected failures and virtual time. Each trial reports duplicate physical applications, rejected stale writes, chain validity and agreement with the expected final state. The offline report includes these observations and the SQLite migration audit.
+
+The v1.1.0 suite checks twelve scenarios against the canonical fixture. Benchmark SHA-256 `a39836960a9292c1b683a6fcf991e6d13abc3e81e8dc62066fc826d7c829c2ab`.
 
 ## First run
 

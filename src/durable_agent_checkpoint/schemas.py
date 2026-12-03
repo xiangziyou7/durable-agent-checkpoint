@@ -6,15 +6,17 @@ from typing import Any
 
 from ._core import canonical_json
 from .archive import RunArchiveManifest
+from .chaos import ChaosRunReport
 from .journal import ChainVerificationReport, JournalEntry, StateSnapshot
 from .lease import WorkerLease
 from .retry import RetryPolicy
+from .sqlite_store import SqliteAuditReport
 from .subruns import SubRunTreeReport
 from .verifier import VerificationReport
 
 
 def export_artifact_schemas(*, version: str = "0.2.0") -> dict[str, dict[str, Any]]:
-    if version not in ("0.2.0", "1.0.0"):
+    if version not in ("0.2.0", "1.0.0", "1.1.0"):
         raise ValueError("unknown schema bundle version")
     return {
         model.__name__: {
@@ -28,7 +30,8 @@ def export_artifact_schemas(*, version: str = "0.2.0") -> dict[str, dict[str, An
             VerificationReport,
             SubRunTreeReport,
             RunArchiveManifest,
-            *((WorkerLease, RetryPolicy) if version == "1.0.0" else ()),
+            *((WorkerLease, RetryPolicy) if version != "0.2.0" else ()),
+            *((SqliteAuditReport, ChaosRunReport) if version == "1.1.0" else ()),
         )
     }
 

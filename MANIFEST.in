@@ -1,4 +1,6 @@
-include README_zh.md action.yml
+include README_zh.md README.zh-CN.md CHANGELOG.md action.yml
+recursive-include schemas *.json
+include benchmarks/expected_results.json
 recursive-include benchmarks *.py
 recursive-include examples *.py
 recursive-include tests *.py

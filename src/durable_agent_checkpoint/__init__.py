@@ -22,6 +22,7 @@ from .archive import (
     import_run_archive,
 )
 from .async_executor import AsyncDurableAgentRunner
+from .chaos import ChaosProfile, ChaosRunReport, ChaosTrialResult, run_chaos_soak
 from .executor import DurableAgentRunner
 from .idempotency import (
     CrashInjector,
@@ -39,6 +40,7 @@ from .lease import FakeClock, LeaseClock, LeaseHeldError, LeaseManager, StaleLea
 from .otlp import export_run_otlp
 from .retry import RetryAttempt, RetryExhaustedError, RetryPolicy, TransientStepError
 from .schemas import export_artifact_schemas, write_schema_bundle
+from .sqlite_store import SqliteAuditReport, SqliteJournalStore, SqliteLeaseStore
 from .subruns import SubRunLink, SubRunTreeReport, spawn_subrun, verify_subrun_tree
 from .verifier import (
     EffectAudit,
@@ -48,12 +50,15 @@ from .verifier import (
     VerificationReport,
 )
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 __all__ = [
     "AsyncDurableAgentRunner",
     "BranchConflict",
     "ChainVerificationReport",
+    "ChaosProfile",
+    "ChaosRunReport",
+    "ChaosTrialResult",
     "CheckpointError",
     "CheckpointModel",
     "CompactionAnchor",
@@ -82,6 +87,9 @@ __all__ = [
     "RunArchiveManifest",
     "SideEffectKind",
     "SideEffectLedger",
+    "SqliteAuditReport",
+    "SqliteJournalStore",
+    "SqliteLeaseStore",
     "StaleLeaseError",
     "StateSnapshot",
     "StepFailed",
@@ -102,6 +110,7 @@ __all__ = [
     "export_run_archive",
     "export_run_otlp",
     "import_run_archive",
+    "run_chaos_soak",
     "sha256_canonical",
     "spawn_subrun",
     "verify_subrun_tree",
