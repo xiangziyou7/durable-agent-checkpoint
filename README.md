@@ -2,7 +2,49 @@
 
 [中文说明](README.zh-CN.md)
 
-Resume a multi-step agent after a process crash, inspect its history, and undo speculative tool calls. Version 1.1.0 runs offline on Python 3.11+ with Pydantic v2 and SQLite. It provides the durable execution component alongside `agent-eval-harness` for evaluation and `mcp-sandbox-guard` for runtime isolation.
+Resume a multi-step agent after a process crash, inspect its history, and undo speculative tool calls. Version 1.2.0 runs offline on Python 3.11+ with Pydantic v2 and SQLite. It provides the durable execution component alongside `agent-eval-harness` for evaluation and `mcp-sandbox-guard` for runtime isolation.
+
+## Pause a write for approval
+
+Create the request before dispatch. Give each reviewer a separate secret of at least 32 random bytes and load the trusted identity-to-role mapping into the gate. The example assumes the reservation service supplies a `KeyedTool` named `reserve` and atomically records each physical write with its idempotency key.
+
+```python
+from durable_agent_checkpoint import (
+    ApprovalDecision, ApprovalGate, ApprovalPolicy, SqliteJournalStore, sha256_canonical,
+)
+
+args = {"seats": 2}
+reviewers = {"alice": ("operator", operator_key), "bob": ("security", security_key)}
+with SqliteJournalStore("orders.sqlite") as store:
+    gate = ApprovalGate(store, "order-42", approvers=reviewers)
+    request = gate.request_approval(
+        "seat-review", step_id="book", action_summary="Reserve two seats",
+        payload_sha256=sha256_canonical({"tool": reserve.name, "args": args}),
+        now_ms=1000, policy=ApprovalPolicy(required_approvals=2),
+    )
+
+# Each reviewer signs independently. Deliver each decision to the run owner.
+decision = ApprovalDecision.sign(
+    request, decision_id="alice-1", approver_id="alice", role="operator",
+    verdict="approve", decided_at_ms=1010, key=operator_key,
+)
+with SqliteJournalStore("orders.sqlite") as store:
+    gate = ApprovalGate(store, "order-42", approvers=reviewers)
+    gate.record_decision(decision, now_ms=1011)
+    # After Bob's signed decision has also been recorded:
+    if gate.can_resume("seat-review", expected_payload_sha256=request.payload_sha256, now_ms=1030).valid:
+        gate.resume_step("seat-review", reserve, args, now_ms=1030)
+```
+
+`dac verify-approval` reads the reviewer map from `--keys` or the file named by `DAC_APPROVAL_KEYS`. Each identity maps to an object with a `role` string and a hex-encoded secret in `key_hex`. Keep this file with the trusted verifier. Supply `--expected-payload-sha256` to check an independently supplied payload. The CLI defaults to Unix epoch milliseconds. Pass `--now-ms` when the workflow uses a logical clock.
+
+```sh
+dac verify-approval --store orders.sqlite --run-id order-42 --request-id seat-review --now-ms 1030 --keys reviewers.json
+dac prove-checkpoint --store orders.sqlite --run-id order-42 --seq 1 --verify --out proof.json
+dac export-schemas --version 1.2.0 --out-dir contracts
+```
+
+The proof CLI uses one-based journal sequences. Python proof indices start at zero. To authenticate a checkpoint offline, call `verify_inclusion_proof(proof, event=entry, expected_root=root, expected_size=size, expected_index=index)` with independently retained audit coordinates. The v1.2.0 suite checks 14 scenarios. Its canonical SHA-256 is `dd699a8694f80e448539b25d6dce718e1587dcbc05404058848338ce3755abdc`.
 
 ## SQLite stores and repeatable chaos trials
 
@@ -27,8 +69,7 @@ with SqliteLeaseStore("orders.sqlite") as leases:
 dac sqlite-verify orders.sqlite --json
 dac chaos-soak --seed 7 --trials 12 --workers 3 --backend both --json
 python benchmarks/run_suite.py --check
-dac report --from-benchmark --version 1.1.0 --out audit.html
-dac export-schemas --version 1.1.0 --out-dir contracts
+dac report --from-benchmark --version 1.2.0 --out audit.html
 ```
 
 The twelve-trial default covers each of the six crash phases on both storage interfaces. Paired trials use the same worker order, injected failures and virtual time. Each trial reports duplicate physical applications, rejected stale writes, chain validity and agreement with the expected final state. The offline report includes these observations and the SQLite migration audit.

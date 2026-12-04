@@ -33,6 +33,7 @@ class DurableAgentRunner:
         self.journal = journal._bound(lease)
         self.run_id = run_id
         self.branch_id = branch_id
+        self._approval_request_id: str | None = None
         self.ledger = SideEffectLedger(
             self.journal, run_id, injector, retry_policy=retry_policy, sleep=sleep
         )
@@ -140,6 +141,10 @@ class DurableAgentRunner:
 
         def preflight() -> None:
             self._open()
+            if self.branch_id == "main":
+                review = self._last("@approval/" + step_key)
+                if review and self._approval_request_id != review.idempotency_key:
+                    raise CheckpointError("use ApprovalGate.resume_step for the reviewed step")
             if (
                 self.branch_id != "main"
                 and kind != SideEffectKind.READ_ONLY

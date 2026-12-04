@@ -4,11 +4,15 @@ import hashlib
 from pathlib import Path
 from typing import Any
 
+from pydantic import TypeAdapter
+
 from ._core import canonical_json
+from .approval import ApprovalVerificationResult
 from .archive import RunArchiveManifest
 from .chaos import ChaosRunReport
 from .journal import ChainVerificationReport, JournalEntry, StateSnapshot
 from .lease import WorkerLease
+from .merkle import MerkleInclusionProof
 from .retry import RetryPolicy
 from .sqlite_store import SqliteAuditReport
 from .subruns import SubRunTreeReport
@@ -16,9 +20,9 @@ from .verifier import VerificationReport
 
 
 def export_artifact_schemas(*, version: str = "0.2.0") -> dict[str, dict[str, Any]]:
-    if version not in ("0.2.0", "1.0.0", "1.1.0"):
+    if version not in ("0.2.0", "1.0.0", "1.1.0", "1.2.0"):
         raise ValueError("unknown schema bundle version")
-    return {
+    schemas = {
         model.__name__: {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             **model.model_json_schema(),
@@ -31,9 +35,20 @@ def export_artifact_schemas(*, version: str = "0.2.0") -> dict[str, dict[str, An
             SubRunTreeReport,
             RunArchiveManifest,
             *((WorkerLease, RetryPolicy) if version != "0.2.0" else ()),
-            *((SqliteAuditReport, ChaosRunReport) if version == "1.1.0" else ()),
+            *((SqliteAuditReport, ChaosRunReport) if version in ("1.1.0", "1.2.0") else ()),
         )
     }
+
+    if version == "1.2.0":
+        for name, model in (
+            ("approval_verification_result", ApprovalVerificationResult),
+            ("merkle_inclusion_proof", MerkleInclusionProof),
+        ):
+            schemas[name] = {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                **TypeAdapter(model).json_schema(),
+            }
+    return schemas
 
 
 def write_schema_bundle(out_dir: str | Path, *, version: str = "1.0.0") -> dict[str, str]:

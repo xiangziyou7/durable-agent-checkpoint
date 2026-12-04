@@ -14,6 +14,13 @@ from ._core import (
     canonical_json,
     sha256_canonical,
 )
+from .approval import (
+    ApprovalDecision,
+    ApprovalGate,
+    ApprovalPolicy,
+    ApprovalRequest,
+    ApprovalVerificationResult,
+)
 from .archive import (
     CompactionAnchor,
     RunArchiveManifest,
@@ -37,6 +44,16 @@ from .idempotency import (
 )
 from .journal import ChainVerificationReport, ExecutionJournal, JournalEntry, StateSnapshot
 from .lease import FakeClock, LeaseClock, LeaseHeldError, LeaseManager, StaleLeaseError, WorkerLease
+from .merkle import (
+    CheckpointMerkleTree,
+    MerkleConsistencySummary,
+    MerkleInclusionProof,
+    MerkleProofStep,
+    build_checkpoint_merkle_tree,
+    generate_inclusion_proof,
+    verify_append_only_extension,
+    verify_inclusion_proof,
+)
 from .otlp import export_run_otlp
 from .retry import RetryAttempt, RetryExhaustedError, RetryPolicy, TransientStepError
 from .schemas import export_artifact_schemas, write_schema_bundle
@@ -50,9 +67,16 @@ from .verifier import (
     VerificationReport,
 )
 
-__version__ = "1.1.0"
+JournalStore = ExecutionJournal
+
+__version__ = "1.2.0"
 
 __all__ = [
+    "ApprovalDecision",
+    "ApprovalGate",
+    "ApprovalPolicy",
+    "ApprovalRequest",
+    "ApprovalVerificationResult",
     "AsyncDurableAgentRunner",
     "BranchConflict",
     "ChainVerificationReport",
@@ -60,6 +84,7 @@ __all__ = [
     "ChaosRunReport",
     "ChaosTrialResult",
     "CheckpointError",
+    "CheckpointMerkleTree",
     "CheckpointModel",
     "CompactionAnchor",
     "CrashInjector",
@@ -75,10 +100,14 @@ __all__ = [
     "InjectedCrash",
     "IntegrityError",
     "JournalEntry",
+    "JournalStore",
     "KeyedTool",
     "LeaseClock",
     "LeaseHeldError",
     "LeaseManager",
+    "MerkleConsistencySummary",
+    "MerkleInclusionProof",
+    "MerkleProofStep",
     "RecoveryVerifier",
     "ReplayDivergenceError",
     "RetryAttempt",
@@ -104,15 +133,19 @@ __all__ = [
     "VerificationReport",
     "WorkerLease",
     "__version__",
+    "build_checkpoint_merkle_tree",
     "canonical_json",
     "compact_run",
     "export_artifact_schemas",
     "export_run_archive",
     "export_run_otlp",
+    "generate_inclusion_proof",
     "import_run_archive",
     "run_chaos_soak",
     "sha256_canonical",
     "spawn_subrun",
+    "verify_append_only_extension",
+    "verify_inclusion_proof",
     "verify_subrun_tree",
     "write_schema_bundle",
 ]

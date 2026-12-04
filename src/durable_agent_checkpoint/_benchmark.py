@@ -5,6 +5,7 @@ import hashlib
 import json
 import sqlite3
 from contextlib import closing
+from dataclasses import replace
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -20,13 +21,19 @@ from ._core import (
     sha256_canonical,
 )
 from ._receiver import ReceiptStore
+from .approval import ApprovalDecision, ApprovalGate, ApprovalPolicy
 from .archive import compact_run, export_run_archive, import_run_archive
 from .async_executor import AsyncDurableAgentRunner
 from .chaos import ChaosProfile, run_chaos_soak
 from .executor import DurableAgentRunner
-from .idempotency import KeyedTool, ToolReceipt
+from .idempotency import InjectedCrash, KeyedTool, ToolReceipt
 from .journal import ExecutionJournal
 from .lease import FakeClock, LeaseHeldError, LeaseManager, StaleLeaseError
+from .merkle import (
+    build_checkpoint_merkle_tree,
+    verify_append_only_extension,
+    verify_inclusion_proof,
+)
 from .otlp import export_run_otlp
 from .retry import RetryPolicy, TransientStepError
 from .schemas import write_schema_bundle
@@ -395,4 +402,127 @@ def run_release_suite() -> dict[str, Any]:
     report["scenarios"].append(
         {"name": "chaos_soak_multi_worker_fencing", **chaos.model_dump(mode="json")}
     )
+    return {**report, "sha256": sha256_canonical(report)}
+
+
+V120_SHA256 = "dd699a8694f80e448539b25d6dce718e1587dcbc05404058848338ce3755abdc"
+
+
+def _approval_scenario(directory: Path) -> dict[str, Any]:
+    path = directory / "review.sqlite"
+    credentials = {"alice": ("operator", b"a" * 32), "bob": ("security", b"b" * 32)}
+    receiver = ReceiptStore(directory / "service.sqlite")
+    tool = KeyedTool("reserve", receiver.apply, receiver.lookup)
+    args = {"value": 7}
+    payload = sha256_canonical({"tool": tool.name, "args": args})
+    try:
+        with SqliteJournalStore(path) as store:
+            gate = ApprovalGate(store, "run", approvers=credentials)
+            req = gate.request_approval(
+                "review",
+                step_id="write",
+                action_summary="reserve",
+                payload_sha256=payload,
+                policy=ApprovalPolicy(required_approvals=2, ttl_ms=10),
+                now_ms=0,
+            )
+            require(
+                not gate.can_resume("review", expected_payload_sha256=payload, now_ms=0).valid,
+                "pending gate opened",
+            )
+            raise InjectedCrash()
+    except InjectedCrash:
+        pass
+    with SqliteJournalStore(path) as store:
+        gate = ApprovalGate(store, "run", approvers=credentials)
+        first = ApprovalDecision.sign(
+            req,
+            decision_id="vote-a",
+            approver_id="alice",
+            role="operator",
+            verdict="approve",
+            decided_at_ms=1,
+            key=credentials["alice"][1],
+        )
+        second = ApprovalDecision.sign(
+            req,
+            decision_id="vote-b",
+            approver_id="bob",
+            role="security",
+            verdict="approve",
+            decided_at_ms=2,
+            key=credentials["bob"][1],
+        )
+        require(gate.record_decision(first, now_ms=1).status == "pending", "premature quorum")
+        for invalid in (
+            ApprovalDecision.sign(
+                req,
+                decision_id="again",
+                approver_id="alice",
+                role="operator",
+                verdict="approve",
+                decided_at_ms=2,
+                key=credentials["alice"][1],
+            ),
+            replace(second, role="operator"),
+        ):
+            try:
+                gate.record_decision(invalid, now_ms=2)
+            except ValueError:
+                pass
+            else:
+                raise RuntimeError("invalid reviewer accepted")
+        require(gate.record_decision(second, now_ms=2).status == "approved", "missing quorum")
+        for digest, when in (("0" * 64, 2), (payload, 10)):
+            require(
+                not gate.can_resume("review", expected_payload_sha256=digest, now_ms=when).valid,
+                "stale or changed contract accepted",
+            )
+        for _ in range(2):
+            gate.resume_step("review", tool, args, now_ms=2)
+        applications = sum(receiver.observe().applications.values())
+        require(applications == 1, "reviewed step applied more than once")
+        return {
+            "name": "S13_hitl_approval_quorum_crash_resume",
+            "approvals": 2,
+            "applications": applications,
+            "head_sha256": store.head("run")[1],
+        }
+
+
+def _merkle_scenario() -> dict[str, Any]:
+    with ExecutionJournal() as journal:
+        events = [
+            journal.append("proofs", "main", f"step-{i}", output_json=str(i)) for i in range(64)
+        ]
+    tree = build_checkpoint_merkle_tree(events)
+    old = build_checkpoint_merkle_tree(events[:37])
+    require(verify_append_only_extension(37, old.root_hash, events).valid, "prefix root changed")
+    rejected = 0
+    for i, event in enumerate(events):
+        proof = tree.inclusion_proof(i)
+        require(
+            len(proof.steps) == 6
+            and verify_inclusion_proof(proof, expected_root=tree.root_hash, event=event),
+            "invalid inclusion path",
+        )
+        for bit in range(256):
+            altered = replace(proof, leaf_hash=f"{int(proof.leaf_hash, 16) ^ (1 << bit):064x}")
+            rejected += not verify_inclusion_proof(altered, expected_root=tree.root_hash)
+    require(rejected == 64 * 256, "accepted altered leaf")
+    return {
+        "name": "S14_merkle_inclusion_and_tamper_detection",
+        "root_hash": tree.root_hash,
+        "old_root": old.root_hash,
+        "verified": len(events),
+        "rejected": rejected,
+        "steps": 6,
+    }
+
+
+def run_v120_suite() -> dict[str, Any]:
+    report = run_release_suite()
+    require(report.pop("sha256") == V110_SHA256, "v1.1.0 benchmark changed")
+    with TemporaryDirectory() as directory:
+        report["scenarios"].extend((_approval_scenario(Path(directory)), _merkle_scenario()))
     return {**report, "sha256": sha256_canonical(report)}

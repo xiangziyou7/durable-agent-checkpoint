@@ -2,19 +2,31 @@
 
 import argparse
 import json
+import os
 import sqlite3
 import sys
+import time
 from collections.abc import Sequence
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, TextIO
 
-from ._benchmark import V1_SHA256, V110_SHA256, run_benchmarks, run_release_suite
+from ._benchmark import (
+    V1_SHA256,
+    V110_SHA256,
+    V120_SHA256,
+    run_benchmarks,
+    run_release_suite,
+    run_v120_suite,
+)
 from ._core import CheckpointError, canonical_json
+from .approval import ApprovalGate
 from .archive import _restore, _validated_archive, export_run_archive
 from .chaos import ChaosProfile, run_chaos_soak
 from .html_report import render_report
 from .journal import ExecutionJournal
 from .lease import LeaseManager, WorkerLease
+from .merkle import generate_inclusion_proof, verify_inclusion_proof
 from .otlp import export_run_otlp
 from .schemas import write_schema_bundle
 from .sqlite_store import SqliteJournalStore
@@ -26,7 +38,25 @@ def main(argv: Sequence[str] | None = None, *, stdout: TextIO | None = None) -> 
     subs = parser.add_subparsers(dest="command", required=True)
     schemas = subs.add_parser("export-schemas")
     schemas.add_argument("--out-dir", type=Path, required=True)
-    schemas.add_argument("--version", choices=("0.2.0", "1.0.0", "1.1.0"), default="1.0.0")
+    schemas.add_argument("--version", choices=("0.2.0", "1.0.0", "1.1.0", "1.2.0"), default="1.0.0")
+    for name in ("verify-approval", "prove-checkpoint"):
+        check = subs.add_parser(name)
+        check.add_argument("--store", type=Path, required=True)
+        check.add_argument("--run-id", required=True)
+        check.add_argument("--out", type=Path)
+        if name == "verify-approval":
+            check.add_argument("--request-id", required=True)
+            check.add_argument("--now-ms", type=int)
+            check.add_argument(
+                "--keys",
+                type=Path,
+                default=os.environ.get("DAC_APPROVAL_KEYS"),
+                help="trusted reviewer credentials JSON",
+            )
+            check.add_argument("--expected-payload-sha256")
+        else:
+            check.add_argument("--seq", type=int, required=True)
+            check.add_argument("--verify", action="store_true")
     audit = subs.add_parser("sqlite-verify")
     audit.add_argument("db", type=Path)
     audit.add_argument("--json", action="store_true")
@@ -53,7 +83,7 @@ def main(argv: Sequence[str] | None = None, *, stdout: TextIO | None = None) -> 
     ):
         sub = subs.add_parser(name)
         if name in ("benchmark", "report"):
-            sub.add_argument("--version", choices=("1.0.0", "1.1.0"), default="1.0.0")
+            sub.add_argument("--version", choices=("1.0.0", "1.1.0", "1.2.0"), default="1.0.0")
         if name == "report":
             sub.add_argument("--from-benchmark", action="store_true", required=True)
             sub.add_argument("--out", type=Path, required=True)
@@ -82,6 +112,57 @@ def main(argv: Sequence[str] | None = None, *, stdout: TextIO | None = None) -> 
         if args.command == "export-schemas":
             write_schema_bundle(args.out_dir, version=args.version)
             return 0
+        if args.command in ("verify-approval", "prove-checkpoint"):
+            path = args.store / "journal.sqlite" if args.store.is_dir() else args.store
+            with ExecutionJournal(path, readonly=True) as journal, journal.transaction(write=False):
+                if args.out:
+                    journal.check_output_path(args.out)
+                if args.command == "verify-approval":
+                    credentials = {}
+                    if args.keys:
+                        if args.out and args.out.exists() and args.out.samefile(args.keys):
+                            raise ValueError("output overlaps reviewer credentials")
+                        keyring = json.loads(args.keys.read_bytes())
+                        if not isinstance(keyring, dict):
+                            raise TypeError("expected reviewer credential map")
+                        for identity, item in keyring.items():
+                            if (
+                                not isinstance(item, dict)
+                                or not isinstance(item.get("role"), str)
+                                or not isinstance(item.get("key_hex"), str)
+                            ):
+                                raise TypeError("invalid reviewer credential")
+                            credentials[identity] = (item["role"], bytes.fromhex(item["key_hex"]))
+                    gate = ApprovalGate(journal, args.run_id, approvers=credentials)
+                    now_ms = time.time_ns() // 1_000_000 if args.now_ms is None else args.now_ms
+                    if args.expected_payload_sha256 is None:
+                        verified = gate.verify_recorded_approval(args.request_id, now_ms=now_ms)
+                    else:
+                        verified = gate.can_resume(
+                            args.request_id,
+                            now_ms=now_ms,
+                            expected_payload_sha256=args.expected_payload_sha256,
+                        )
+                    result = asdict(verified)
+                    rc = int(not verified.valid)
+                else:
+                    chain = journal.verify_chain(args.run_id)
+                    if not chain.valid:
+                        raise ValueError(chain.reason)
+                    events = journal.entries(args.run_id)
+                    proof = generate_inclusion_proof(events, args.seq - 1)
+                    if args.verify and not verify_inclusion_proof(
+                        proof, event=events[args.seq - 1]
+                    ):
+                        raise ValueError("inclusion proof verification failed")
+                    result = asdict(proof)
+                    result["steps"] = list(result["steps"])
+                encoded = canonical_json(result)
+                if args.out:
+                    args.out.write_bytes((encoded + "\n").encode())
+                else:
+                    print(encoded, file=stdout)
+                return rc
         if args.command == "release-lease":
             if not args.db.is_file():
                 raise ValueError("journal does not exist")
@@ -117,13 +198,21 @@ def main(argv: Sequence[str] | None = None, *, stdout: TextIO | None = None) -> 
             rc = int(not soak.valid)
         elif args.command in ("benchmark", "report"):
             result = (
-                run_release_suite() if args.version == "1.1.0" else run_benchmarks(include_v1=True)
+                run_v120_suite()
+                if args.version == "1.2.0"
+                else run_release_suite()
+                if args.version == "1.1.0"
+                else run_benchmarks(include_v1=True)
             )
             if args.command == "report":
                 args.out.write_bytes(render_report(result).encode("utf-8"))
                 return 0
             if args.check and result["sha256"] != (
-                V110_SHA256 if args.version == "1.1.0" else V1_SHA256
+                V120_SHA256
+                if args.version == "1.2.0"
+                else V110_SHA256
+                if args.version == "1.1.0"
+                else V1_SHA256
             ):
                 rc = 1
             if not args.json:
@@ -171,7 +260,7 @@ def main(argv: Sequence[str] | None = None, *, stdout: TextIO | None = None) -> 
             file=stdout,
         )
         return rc
-    except (CheckpointError, sqlite3.Error, KeyError, ValueError, OSError) as exc:
+    except (CheckpointError, sqlite3.Error, KeyError, TypeError, ValueError, OSError) as exc:
         print(f"dac: {exc}", file=sys.stderr)
         return 2
 

@@ -74,4 +74,5 @@ def test_release_report_has_two_additional_offline_svg_panels():
     ],
 )
 def test_release_exports(name):
-    assert dac.__version__ == "1.1.0" and name in dac.__all__ and hasattr(dac, name)
+    major_minor = tuple(int(part) for part in dac.__version__.split(".")[:2])
+    assert major_minor >= (1, 1) and name in dac.__all__ and hasattr(dac, name)

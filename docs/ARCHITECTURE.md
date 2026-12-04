@@ -100,3 +100,21 @@ The report compares reconstructed state, physical application counts and live re
 ## Versioned release artifacts
 
 The v1.1.0 schema export adds `ChaosRunReport` and `SqliteAuditReport`. The combined JSON files use sorted canonical keys and one trailing LF. The v1.0.0 tag published individual schemas through its exporter. The combined eight-model baseline in this release reproduces that exporter and pins its exact bytes in the compatibility tests.
+
+## Durable approval of a main-branch step
+
+`ApprovalGate` accepts the file-backed `ExecutionJournal` (also exported as `JournalStore`) or `SqliteJournalStore`. Each request reserves its main-branch step before the first dispatch. The event uses a reserved step key, the request ID and an `APPROVAL_REQUESTED` payload. The caller may close the database immediately after the method returns. Repeating the same request returns its recorded state. Reusing its identifiers with a different contract fails.
+
+A reviewer authenticates a decision with HMAC-SHA-256 over canonical JSON containing a domain tag, the immutable request contract, and every decision field except the MAC itself. This binds the payload digest, run, step, policy, time window, decision ID, reviewer, role, verdict, reason and decision time. The host supplies its trusted identity-to-role mapping and an independent secret for each reviewer. The symmetric verifier has signing authority and needs the same secret material when auditing historical decisions. Journal entries contain only the decisions and their MACs.
+
+Recording a decision verifies the journal chain and replays the request inside one write transaction. Each accepted decision has a unique ID within its request. The policy controls whether an identity may contribute multiple decisions. A rejection closes a pending request immediately. Reaching quorum also closes voting. The host supplies monotonically advancing logical milliseconds. The interval includes creation and excludes expiry. A late submission durably expires a pending request by default. With `fail_closed_on_expiry=False`, the late submission raises and preserves the pending record. Both policies deny resume at or after the deadline. Read-only audits evaluate the stored state at the supplied instant.
+
+The main-branch runner checks the reservation while acquiring the step intent. `resume_step` verifies the exact tool name and detached arguments and dispatches through the existing journal and receipt protocol. Concurrent or repeated resumes use the same receiver idempotency key. The receiver owns atomic application of the physical effect and publication of its receipt. The authorization check uses the host's time at admission. The receiver can finish later.
+
+## Checkpoint inclusion and prefix consistency
+
+The Merkle tree uses journal order and the complete canonical event bytes, including the linear chain digests. A leaf hashes a zero byte followed by those bytes. An interior node hashes a byte of value one followed by its two raw 32-byte child hashes. At each level an unpaired rightmost node advances unchanged. The empty tree root is SHA-256 of the empty byte string.
+
+Building the tree costs O(N) time and space. Retaining its levels lets `tree.inclusion_proof(index)` generate each subsequent proof in O(log N). The verifier derives the expected sibling positions from the index and tree size and checks each level, the root and the canonical proof checksum. An independent auditor supplies its trusted root, size, index and original checkpoint to authenticate the claimed membership. The CLI validates the journal in a read transaction before constructing a proof.
+
+`verify_append_only_extension(old_size, old_root, events)` recomputes the proposed prefix from the extended journal and returns both sizes and roots with the comparison result. This operation reads the extended journal in O(N) time. The v1.2.0 schema selector adds `approval_verification_result` and `merkle_inclusion_proof` to the ten v1.1.0 contracts.

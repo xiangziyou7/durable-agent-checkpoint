@@ -2,7 +2,7 @@
 
 [English documentation](README.md)
 
-v1.1.0 的存储、迁移、租约和混沌试验命令见[中文使用说明](README.zh-CN.md)。
+v1.2.0 的持久审批、Merkle 证明，以及存储、迁移、租约和混沌试验命令见[中文使用说明](README.zh-CN.md)。
 
 这个库让多步 Agent 在进程崩溃后继续执行，保留每一步的工具回执，并支持撤销推测分支。v1.0.0 使用 Python 3.11+、Pydantic v2 和标准库 SQLite，可离线运行。它与负责评测的 `agent-eval-harness`、负责运行时隔离的 `mcp-sandbox-guard` 配套。
 

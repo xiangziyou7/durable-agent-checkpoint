@@ -1,6 +1,22 @@
 # durable-agent-checkpoint
 
-在多步 Agent 崩溃后恢复执行，核对每一次工具调用，并检查重复副作用。v1.1.0 需要 Python 3.11 或更高版本、Pydantic v2 和标准库 SQLite。安装与工作流示例、分支补偿、归档和链验证见[中文基础指南](README_zh.md)。
+在多步 Agent 崩溃后恢复执行，核对每一次工具调用，并检查重复副作用。v1.2.0 需要 Python 3.11 或更高版本、Pydantic v2 和标准库 SQLite。安装与工作流示例、分支补偿、归档和链验证见[中文基础指南](README_zh.md)。
+
+## 在执行写操作前等待人工审批
+
+在首次执行主分支步骤前，用 `ApprovalGate.request_approval` 保存请求。传入运行标识、步骤、操作说明，以及对 `{"tool": 工具名, "args": 参数}` 计算的规范 JSON 摘要。进程重启后，用同一运行标识重新打开日志。重复提交相同请求会取得原记录和原到期时间。
+
+每位审批人用独立密钥调用 `ApprovalDecision.sign`。运行方用 `record_decision` 核验签名、身份、角色和时间。默认每人一票，拒绝票必须填写原因。达到人数要求后，用 `resume_step` 执行已审批的 `KeyedTool`。接收方须在同一事务保存业务结果和幂等键，以便崩溃恢复时复用回执。
+
+```sh
+dac verify-approval --store orders.sqlite --run-id order-42 --request-id seat-review --now-ms 1030 --keys reviewers.json
+dac prove-checkpoint --store orders.sqlite --run-id order-42 --seq 1 --verify --out proof.json
+dac export-schemas --version 1.2.0 --out-dir contracts
+```
+
+凭据文件按审批人标识保存 `role` 和 `key_hex`，每个密钥至少 32 个随机字节。也可通过环境变量 `DAC_APPROVAL_KEYS` 指定该文件。指定 `--expected-payload-sha256` 可将审批记录与待执行参数独立比对。逻辑时钟工作流应传入 `--now-ms`，省略时 CLI 使用当前 Unix 毫秒时间。
+
+Merkle 证明绑定完整日志条目。CLI 的序号从 1 开始，Python 叶索引从 0 开始。离线核验时向 `verify_inclusion_proof` 传入原条目以及独立留存的根哈希、树大小和叶索引。64 个条目的每条证明包含 6 个兄弟哈希。v1.2.0 共导出 12 个 schema，14 场景基准摘要为 `dd699a8694f80e448539b25d6dce718e1587dcbc05404058848338ce3755abdc`。
 
 ## 写入和检查 SQLite 日志
 

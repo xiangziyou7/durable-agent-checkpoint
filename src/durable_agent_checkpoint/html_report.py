@@ -147,6 +147,10 @@ def render_report(report: dict[str, Any]) -> str:
                     f"Attempts at {scenario['dispatch_times']} seconds. "
                     f"Stopped on {', '.join(scenario['stopped'])}"
                 )
+            elif name == "S13_hitl_approval_quorum_crash_resume":
+                detail = f"{scenario['approvals']} approvals, {scenario['applications']} physical application"
+            elif name == "S14_merkle_inclusion_and_tamper_detection":
+                detail = f"{scenario['verified']} inclusion proofs, {scenario['rejected']} altered leaves rejected"
             elif name == "chaos_soak_multi_worker_fencing":
                 detail = f"{len(scenario['trials'])} trials with seed {scenario['profile']['seed']}"
             elif name == "sqlite_wal_tamper_and_migration":
