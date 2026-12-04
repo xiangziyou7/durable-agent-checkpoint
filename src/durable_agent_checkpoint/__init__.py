@@ -30,6 +30,16 @@ from .archive import (
 )
 from .async_executor import AsyncDurableAgentRunner
 from .chaos import ChaosProfile, ChaosRunReport, ChaosTrialResult, run_chaos_soak
+from .compaction_gc import (
+    CompactionGcReport,
+    CompactionPlan,
+    CompactionPlanEntry,
+    MerkleEpochReceipt,
+    RetentionPolicy,
+    execute_compaction_gc,
+    plan_compaction,
+    verify_merkle_epoch_receipt,
+)
 from .executor import DurableAgentRunner
 from .idempotency import (
     CrashInjector,
@@ -69,7 +79,7 @@ from .verifier import (
 
 JournalStore = ExecutionJournal
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 __all__ = [
     "ApprovalDecision",
@@ -87,6 +97,9 @@ __all__ = [
     "CheckpointMerkleTree",
     "CheckpointModel",
     "CompactionAnchor",
+    "CompactionGcReport",
+    "CompactionPlan",
+    "CompactionPlanEntry",
     "CrashInjector",
     "CrashPhase",
     "CrashPoint",
@@ -106,10 +119,12 @@ __all__ = [
     "LeaseHeldError",
     "LeaseManager",
     "MerkleConsistencySummary",
+    "MerkleEpochReceipt",
     "MerkleInclusionProof",
     "MerkleProofStep",
     "RecoveryVerifier",
     "ReplayDivergenceError",
+    "RetentionPolicy",
     "RetryAttempt",
     "RetryExhaustedError",
     "RetryPolicy",
@@ -136,16 +151,19 @@ __all__ = [
     "build_checkpoint_merkle_tree",
     "canonical_json",
     "compact_run",
+    "execute_compaction_gc",
     "export_artifact_schemas",
     "export_run_archive",
     "export_run_otlp",
     "generate_inclusion_proof",
     "import_run_archive",
+    "plan_compaction",
     "run_chaos_soak",
     "sha256_canonical",
     "spawn_subrun",
     "verify_append_only_extension",
     "verify_inclusion_proof",
+    "verify_merkle_epoch_receipt",
     "verify_subrun_tree",
     "write_schema_bundle",
 ]

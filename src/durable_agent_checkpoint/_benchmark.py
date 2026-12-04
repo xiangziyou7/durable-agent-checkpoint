@@ -25,6 +25,7 @@ from .approval import ApprovalDecision, ApprovalGate, ApprovalPolicy
 from .archive import compact_run, export_run_archive, import_run_archive
 from .async_executor import AsyncDurableAgentRunner
 from .chaos import ChaosProfile, run_chaos_soak
+from .compaction_gc import execute_compaction_gc, plan_compaction, verify_merkle_epoch_receipt
 from .executor import DurableAgentRunner
 from .idempotency import InjectedCrash, KeyedTool, ToolReceipt
 from .journal import ExecutionJournal
@@ -525,4 +526,125 @@ def run_v120_suite() -> dict[str, Any]:
     require(report.pop("sha256") == V110_SHA256, "v1.1.0 benchmark changed")
     with TemporaryDirectory() as directory:
         report["scenarios"].extend((_approval_scenario(Path(directory)), _merkle_scenario()))
+    return {**report, "sha256": sha256_canonical(report)}
+
+
+V130_SHA256 = "f0bd4028531a232eb26e6a8989d0d60a2fe8d5b97c64b87b14b89ebab4d17850"
+
+
+def _seed_gc_events(journal: ExecutionJournal, run: str) -> None:
+    for i in range(8):
+        journal.append(run, "main", f"step-{i}", output_json=str(i))
+
+
+def _pinned_gc_scenario() -> dict[str, Any]:
+    def pause(child: DurableAgentRunner) -> None:
+        raise InjectedCrash()
+
+    with ExecutionJournal(clock=FakeClock(10)) as journal:
+        ApprovalGate(journal, "review").request_approval(
+            "request",
+            step_id="write",
+            action_summary="reserve",
+            payload_sha256=sha256_canonical(7),
+            now_ms=0,
+        )
+        try:
+            spawn_subrun(
+                DurableAgentRunner(journal, "parent"), "delegate", pause, child_run_id="child"
+            )
+        except InjectedCrash:
+            pass
+        edge = journal.latest("parent", "main", "@subrun/delegate")
+        if edge is None:
+            raise RuntimeError("missing active subrun")
+        runs = ["review", "parent", "owned"]
+        for run in runs:
+            _seed_gc_events(journal, run)
+        pre = {run: journal.entries(run) for run in runs}
+        roots = {run: build_checkpoint_merkle_tree(events).root_hash for run, events in pre.items()}
+        lease = LeaseManager(journal).acquire("owned", "worker", 10)
+        require(
+            plan_compaction(journal, ["owned"]).entries[0].reason == "active_lease_held",
+            "leased run planned without credentials",
+        )
+        report = execute_compaction_gc(journal, runs, leases={"owned": lease})
+        owned, parent, review = report.plan.entries
+        require(
+            report.compacted_run_ids == ["owned", "parent"]
+            and review.reason == "pinned_by_pending_approval"
+            and review.pinned_seq == 1
+            and journal.entries("review") == pre["review"]
+            and parent.pinned_seq == parent.planned_retain_from_seq == edge.seq
+            and owned.pinned_seq is None,
+            "GC moved past an approval or subrun pin",
+        )
+        verified = sum(
+            verify_merkle_epoch_receipt(
+                r, pre_events=pre[r.run_id], expected_pre_root=roots[r.run_id]
+            )
+            for r in report.receipts
+        )
+        require(
+            verified == 2 and report.receipts[0].fencing_token == lease.fencing_token,
+            "missing or invalid fenced epoch receipt",
+        )
+        return {
+            "name": "S15_lease_protected_compaction_gc",
+            "approval_pin": review.pinned_seq,
+            "subrun_pin": parent.pinned_seq,
+            "fencing_token": report.receipts[0].fencing_token,
+            "verified_receipts": verified,
+            "report_sha256": report.report_sha256,
+        }
+
+
+def _mixed_gc_scenario() -> dict[str, Any]:
+    clock = FakeClock(0)
+    with ExecutionJournal(clock=clock) as journal:
+        runs = ["corrupt", "expired", "healthy-a", "healthy-b", "stale"]
+        for run in runs:
+            _seed_gc_events(journal, run)
+        manager = LeaseManager(journal)
+        expired = manager.acquire("expired", "worker", 1)
+        stale = manager.acquire("stale", "worker", 10)
+        manager.acquire("stale", "worker", 10)
+        clock.advance(1)
+        journal._db.execute("UPDATE entries SET output_json='9' WHERE run_id='corrupt' AND seq=2")
+        pre = {run: journal.entries(run) for run in ("healthy-a", "healthy-b")}
+        heads = {run: journal.head(run) for run in runs}
+        report = execute_compaction_gc(journal, runs, leases={"stale": stale, "expired": expired})
+        skips = {e.run_id: e.reason for e in report.plan.entries if e.action == "skip"}
+        require(
+            skips
+            == {"corrupt": "integrity_error", "expired": "stale_lease", "stale": "stale_lease"}
+            and all(journal.head(run) == heads[run] for run in skips)
+            and report.compacted_run_ids == sorted(pre),
+            "GC did not isolate the skipped runs",
+        )
+        rejected = 0
+        for receipt in report.receipts:
+            run = receipt.run_id
+            require(
+                journal.verify_chain(run).valid
+                and verify_merkle_epoch_receipt(receipt, pre_events=pre[run]),
+                "healthy run failed verification",
+            )
+            flipped = f"{int(receipt.receipt_sha256, 16) ^ 1:064x}"
+            altered = receipt.model_copy(update={"receipt_sha256": flipped})
+            rejected += not verify_merkle_epoch_receipt(altered, pre_events=pre[run])
+        require(rejected == len(pre), "altered epoch receipt accepted")
+        return {
+            "name": "S16_mixed_compaction_gc",
+            "compacted": report.compacted_run_ids,
+            "skipped": skips,
+            "tamper_rejections": rejected,
+            "report_sha256": report.report_sha256,
+        }
+
+
+def run_v130_suite() -> dict[str, Any]:
+    report = run_v120_suite()
+    require(report.pop("sha256") == V120_SHA256, "v1.2.0 benchmark changed")
+    report["scenarios"].extend((_pinned_gc_scenario(), _mixed_gc_scenario()))
     return {**report, "sha256": sha256_canonical(report)}

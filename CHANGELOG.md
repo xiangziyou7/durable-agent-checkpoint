@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.3.0]
+
+- Added `compaction_gc` (selected via Best-of-2 + TEX 2x2 cross-evaluation across 293 combined adversarial tests): deterministic multi-run retention planner (`plan_compaction`), atomic lease-protected compaction GC (`execute_compaction_gc`), pending HITL approval & active subrun pinning, and fail-closed `MerkleEpochReceipt` verification (`verify_merkle_epoch_receipt`).
+- Added `dac plan-gc`, `dac run-gc`, and `dac verify-gc-receipt` CLI commands with atomic output writing and read-only dry-run enforcement.
+- Added the 14-contract `v1.3.0` schema bundle (`schemas/artifact-schemas-1.3.0.json`, adding `CompactionGcReport` and `MerkleEpochReceipt`) and the 16-scenario deterministic benchmark (`V130_SHA256`). All `v0.2.0`–`v1.2.0` schema selectors and benchmark digests remain unchanged.
+
 ## [1.2.0]
 
 - Added durable main-branch approval requests with authenticated reviewer decisions, logical expiry, quorum verification, and keyed dispatch after restart.

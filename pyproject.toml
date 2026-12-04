@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "durable-agent-checkpoint"
-version = "1.2.0"
+version = "1.3.0"
 description = "Deterministic execution journals, saga rollback and crash-recovery verification"
 readme = "README.md"
 requires-python = ">=3.11"

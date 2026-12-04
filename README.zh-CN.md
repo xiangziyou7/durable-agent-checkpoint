@@ -1,6 +1,20 @@
 # durable-agent-checkpoint
 
-在多步 Agent 崩溃后恢复执行，核对每一次工具调用，并检查重复副作用。v1.2.0 需要 Python 3.11 或更高版本、Pydantic v2 和标准库 SQLite。安装与工作流示例、分支补偿、归档和链验证见[中文基础指南](README_zh.md)。
+在多步 Agent 崩溃后恢复执行，核对每一次工具调用，对历史日志做受租约与审批/子运行保护的冷前缀压缩，并检查重复副作用。v1.3.0 需要 Python 3.11 或更高版本、Pydantic v2 和标准库 SQLite。安装与工作流示例、分支补偿、归档和链验证见[中文基础指南](README_zh.md)。
+
+## 受租约与治理事件保护的多运行压缩 GC（v1.3.0）
+
+`compaction_gc.py` 经 Best-of-2 + TEX 2×2 交叉互杀优选（`293/293` 联合对抗用例全绿），在不干扰活跃 Worker 租约、待决 HITL 审批与未完成子运行的前提下执行原子多运行压缩，并生成可离线验真的 `MerkleEpochReceipt`：
+
+```sh
+dac plan-gc --store orders.sqlite --run-id order-42 --keep-last-events 4 --min-events 8 --now 20.0
+dac run-gc --store orders.sqlite --run-id order-42 --now 20.0 --leases leases.json --out gc-report.json
+dac verify-gc-receipt --receipt receipt.json --pre-events pre-events.json --expected-pre-root <sha256>
+dac export-schemas --version 1.3.0 --out-dir contracts
+dac benchmark --version 1.3.0 --check
+```
+
+v1.3.0 共导出 14 份 Draft 2020-12 Schema（原 12 份契约逐字节不变），16 场景确定性基准摘要为 `f0bd4028531a232eb26e6a8989d0d60a2fe8d5b97c64b87b14b89ebab4d17850`。
 
 ## 在执行写操作前等待人工审批
 

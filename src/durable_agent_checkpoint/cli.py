@@ -6,26 +6,38 @@ import os
 import sqlite3
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, TextIO
+
+from pydantic import TypeAdapter
 
 from ._benchmark import (
     V1_SHA256,
     V110_SHA256,
     V120_SHA256,
+    V130_SHA256,
     run_benchmarks,
     run_release_suite,
     run_v120_suite,
+    run_v130_suite,
 )
 from ._core import CheckpointError, canonical_json
 from .approval import ApprovalGate
-from .archive import _restore, _validated_archive, export_run_archive
+from .archive import _output, _restore, _validated_archive, export_run_archive
 from .chaos import ChaosProfile, run_chaos_soak
+from .compaction_gc import (
+    MerkleEpochReceipt,
+    RetentionPolicy,
+    execute_compaction_gc,
+    plan_compaction,
+    verify_merkle_epoch_receipt,
+)
 from .html_report import render_report
 from .journal import ExecutionJournal
-from .lease import LeaseManager, WorkerLease
+from .lease import FakeClock, LeaseManager, WorkerLease
 from .merkle import generate_inclusion_proof, verify_inclusion_proof
 from .otlp import export_run_otlp
 from .schemas import write_schema_bundle
@@ -33,12 +45,100 @@ from .sqlite_store import SqliteJournalStore
 from .subruns import verify_subrun_tree
 
 
+def _json_arg(value: str) -> tuple[Any, Path | None]:
+    """Read a JSON object or array, supplied inline or as a UTF-8 file."""
+
+    def unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("duplicate JSON field")
+        return fields
+
+    path = None if value.lstrip().startswith(("{", "[")) else Path(value)
+    return json.loads(path.read_bytes() if path else value, object_pairs_hook=unique_fields), path
+
+
+def _gc(args: argparse.Namespace, stdout: TextIO | None) -> int:
+    path = args.store / "journal.sqlite" if args.store.is_dir() else args.store
+    if not path.is_file():
+        raise ValueError("journal does not exist")
+    preview = args.command == "plan-gc" or args.dry_run
+    policy = RetentionPolicy(
+        keep_last_events=args.keep_last_events,
+        min_events_to_compact=args.min_events,
+        require_merkle_epoch_seal=not args.no_seal,
+    )
+    leases = None
+    if args.leases is not None:
+        raw, source = _json_arg(args.leases)
+        leases = TypeAdapter(dict[str, WorkerLease]).validate_python(raw, strict=True)
+        if source and args.out and args.out.exists() and args.out.samefile(source):
+            raise ValueError("output overlaps lease credentials")
+    clock = time.monotonic if args.now is None else FakeClock(args.now)
+    with ExecutionJournal(path, readonly=preview, clock=clock) as journal:
+        if args.out:
+            journal.check_output_path(args.out)
+            if args.out.is_dir():
+                raise ValueError("output must be a file")
+        with _output(args.out) if args.out else nullcontext(None) as stream:
+            artifact = (
+                plan_compaction(journal, args.run_id, policy, leases=leases)
+                if args.command == "plan-gc"
+                else execute_compaction_gc(
+                    journal, args.run_id, policy, leases=leases, dry_run=preview
+                )
+            )
+            encoded = canonical_json(artifact.model_dump(mode="json"))
+            if stream is None:
+                print(encoded, file=stdout)
+            else:
+                stream.write((encoded + "\n").encode("utf-8"))
+    return 0
+
+
+def _verify_gc(args: argparse.Namespace, stdout: TextIO | None) -> int:
+    raw, _ = _json_arg(args.receipt)
+    receipt = MerkleEpochReceipt.model_validate(raw, strict=True)
+    events = None
+    if args.pre_events is not None:
+        events, _ = _json_arg(args.pre_events)
+        if not isinstance(events, list) or not all(isinstance(e, dict) for e in events):
+            raise ValueError("expected an array of pre-compaction journal entries")
+    valid = receipt.model_fields_set == MerkleEpochReceipt.model_fields.keys() and (
+        verify_merkle_epoch_receipt(
+            receipt, pre_events=events, expected_pre_root=args.expected_pre_root
+        )
+    )
+    print(canonical_json({"valid": valid}), file=stdout)
+    return int(not valid)
+
+
 def main(argv: Sequence[str] | None = None, *, stdout: TextIO | None = None) -> int:
     parser = argparse.ArgumentParser(prog="dac")
     subs = parser.add_subparsers(dest="command", required=True)
     schemas = subs.add_parser("export-schemas")
     schemas.add_argument("--out-dir", type=Path, required=True)
-    schemas.add_argument("--version", choices=("0.2.0", "1.0.0", "1.1.0", "1.2.0"), default="1.0.0")
+    versions = ("1.0.0", "1.1.0", "1.2.0", "1.3.0")
+    schemas.add_argument("--version", choices=("0.2.0", *versions), default="1.0.0")
+    defaults = RetentionPolicy()
+    for name in ("plan-gc", "run-gc"):
+        gc = subs.add_parser(name)
+        gc.add_argument("--store", type=Path, required=True)
+        gc.add_argument("--run-id", action="append", required=True)
+        gc.add_argument("--keep-last-events", type=int, default=defaults.keep_last_events)
+        gc.add_argument("--min-events", type=int, default=defaults.min_events_to_compact)
+        gc.add_argument("--now", type=float, help="fixed time in the journal's lease clock domain")
+        gc.add_argument("--leases", help="JSON map from run ID to WorkerLease, inline or by path")
+        gc.add_argument("--out", type=Path)
+        if name == "run-gc":
+            gc.add_argument("--dry-run", action="store_true")
+            gc.add_argument("--no-seal", action="store_true")
+        else:
+            gc.set_defaults(dry_run=False, no_seal=False)
+    receipt = subs.add_parser("verify-gc-receipt")
+    receipt.add_argument("--receipt", required=True, help="receipt JSON, inline or by path")
+    receipt.add_argument("--pre-events", help="pre-compaction event array, inline or by path")
+    receipt.add_argument("--expected-pre-root")
     for name in ("verify-approval", "prove-checkpoint"):
         check = subs.add_parser(name)
         check.add_argument("--store", type=Path, required=True)
@@ -83,7 +183,7 @@ def main(argv: Sequence[str] | None = None, *, stdout: TextIO | None = None) -> 
     ):
         sub = subs.add_parser(name)
         if name in ("benchmark", "report"):
-            sub.add_argument("--version", choices=("1.0.0", "1.1.0", "1.2.0"), default="1.0.0")
+            sub.add_argument("--version", choices=versions, default="1.0.0")
         if name == "report":
             sub.add_argument("--from-benchmark", action="store_true", required=True)
             sub.add_argument("--out", type=Path, required=True)
@@ -109,6 +209,10 @@ def main(argv: Sequence[str] | None = None, *, stdout: TextIO | None = None) -> 
     rc = 0
     try:
         result: dict[str, Any]
+        if args.command in ("plan-gc", "run-gc"):
+            return _gc(args, stdout)
+        if args.command == "verify-gc-receipt":
+            return _verify_gc(args, stdout)
         if args.command == "export-schemas":
             write_schema_bundle(args.out_dir, version=args.version)
             return 0
@@ -197,23 +301,18 @@ def main(argv: Sequence[str] | None = None, *, stdout: TextIO | None = None) -> 
             result = soak.model_dump(mode="json")
             rc = int(not soak.valid)
         elif args.command in ("benchmark", "report"):
-            result = (
-                run_v120_suite()
-                if args.version == "1.2.0"
-                else run_release_suite()
-                if args.version == "1.1.0"
-                else run_benchmarks(include_v1=True)
-            )
+            suites: dict[str, tuple[Callable[[], dict[str, Any]], str]] = {
+                "1.0.0": (lambda: run_benchmarks(include_v1=True), V1_SHA256),
+                "1.1.0": (run_release_suite, V110_SHA256),
+                "1.2.0": (run_v120_suite, V120_SHA256),
+                "1.3.0": (run_v130_suite, V130_SHA256),
+            }
+            suite, digest = suites[args.version]
+            result = suite()
             if args.command == "report":
                 args.out.write_bytes(render_report(result).encode("utf-8"))
                 return 0
-            if args.check and result["sha256"] != (
-                V120_SHA256
-                if args.version == "1.2.0"
-                else V110_SHA256
-                if args.version == "1.1.0"
-                else V1_SHA256
-            ):
+            if args.check and result["sha256"] != digest:
                 rc = 1
             if not args.json:
                 print(result["sha256"], file=stdout)

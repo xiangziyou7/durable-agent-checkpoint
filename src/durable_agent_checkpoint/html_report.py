@@ -151,6 +151,21 @@ def render_report(report: dict[str, Any]) -> str:
                 detail = f"{scenario['approvals']} approvals, {scenario['applications']} physical application"
             elif name == "S14_merkle_inclusion_and_tamper_detection":
                 detail = f"{scenario['verified']} inclusion proofs, {scenario['rejected']} altered leaves rejected"
+            elif name == "S15_lease_protected_compaction_gc":
+                detail = (
+                    f"Approval pinned at sequence {scenario['approval_pin']}, "
+                    f"active subrun pinned at {scenario['subrun_pin']}. "
+                    f"Fencing token {scenario['fencing_token']}, "
+                    f"{scenario['verified_receipts']} verified receipts"
+                )
+            elif name == "S16_mixed_compaction_gc":
+                reasons = ", ".join(
+                    f"{run} ({why})" for run, why in sorted(scenario["skipped"].items())
+                )
+                detail = (
+                    f"Compacted {', '.join(scenario['compacted'])}. Skipped {reasons}. "
+                    f"Rejected {scenario['tamper_rejections']} altered receipts"
+                )
             elif name == "chaos_soak_multi_worker_fencing":
                 detail = f"{len(scenario['trials'])} trials with seed {scenario['profile']['seed']}"
             elif name == "sqlite_wal_tamper_and_migration":

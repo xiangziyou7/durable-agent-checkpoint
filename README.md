@@ -2,7 +2,21 @@
 
 [中文说明](README.zh-CN.md)
 
-Resume a multi-step agent after a process crash, inspect its history, and undo speculative tool calls. Version 1.2.0 runs offline on Python 3.11+ with Pydantic v2 and SQLite. It provides the durable execution component alongside `agent-eval-harness` for evaluation and `mcp-sandbox-guard` for runtime isolation.
+Resume a multi-step agent after a process crash, inspect its history, compact bounded cold prefixes with Merkle epoch receipts, and undo speculative tool calls. Version 1.3.0 runs offline on Python 3.11+ with Pydantic v2 and SQLite. It provides the durable execution component alongside `agent-eval-harness` for evaluation and `mcp-sandbox-guard` for runtime isolation.
+
+## Lease-protected compaction GC and Merkle epoch receipts (v1.3.0)
+
+Plan and execute deterministic multi-run compaction without disturbing active worker leases, pending HITL approvals, or unfinished sub-runs:
+
+```sh
+dac plan-gc --store orders.sqlite --run-id order-42 --keep-last-events 4 --min-events 8 --now 20.0
+dac run-gc --store orders.sqlite --run-id order-42 --now 20.0 --leases leases.json --out gc-report.json
+dac verify-gc-receipt --receipt receipt.json --pre-events pre-events.json --expected-pre-root <sha256>
+dac export-schemas --version 1.3.0 --out-dir contracts
+dac benchmark --version 1.3.0 --check
+```
+
+`compaction_gc.py` was selected via Best-of-2 + TEX 2x2 cross-evaluation (`293/293` combined adversarial tests). The v1.3.0 bundle exports 14 Draft 2020-12 schemas (retaining all 12 prior contracts byte-identical) and verifies 16 deterministic scenarios (`SHA-256 f0bd4028531a232eb26e6a8989d0d60a2fe8d5b97c64b87b14b89ebab4d17850`).
 
 ## Pause a write for approval
 
