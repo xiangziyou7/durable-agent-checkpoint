@@ -17,12 +17,17 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: python -m pip install .
       - run: python -m pip install ".[dev]"
+      - name: Verify frozen saga conformance tests
+        run: >-
+          python -c "from hashlib import sha256; from pathlib import Path;
+          assert sha256(Path('tests/test_distributed_saga_cand_a.py').read_bytes()).hexdigest()
+          == 'ebc6fc571f37351733e755845415ab1702096887d2e8207ea5f3e53ba0010152'"
       - run: python -m pytest -q --junitxml=test-results.xml
       - name: Check conformance coverage
         run: >-
           python -c "from xml.etree import ElementTree as ET;
           cases = ET.parse('test-results.xml').findall('.//testcase');
-          assert len(cases) >= 950 and all(case.find('skipped') is None for case in cases)"
+          assert len(cases) >= 1850 and all(case.find('skipped') is None for case in cases)"
       - run: ruff check src tests benchmarks
       - run: ruff format --check src tests benchmarks
       - run: mypy --strict src

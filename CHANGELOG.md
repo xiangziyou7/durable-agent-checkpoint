@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.4.0]
+
+- Added `DistributedSagaCoordinator` with SQLite WAL recovery, service-handler preflight, reverse compensation, and byte-stable terminal receipts.
+- Added `dac saga-inspect` for read-only replay and `dac saga-verify` for offline hash-chain and transition verification.
+- Added three saga artifacts to the 17-schema bundle. The 18-scenario release benchmark covers 24 crash boundaries and partial compensation exhaustion.
+
 ## [1.3.0]
 
 - Added `compaction_gc` (selected via Best-of-2 + TEX 2x2 cross-evaluation across 293 combined adversarial tests): deterministic multi-run retention planner (`plan_compaction`), atomic lease-protected compaction GC (`execute_compaction_gc`), pending HITL approval & active subrun pinning, and fail-closed `MerkleEpochReceipt` verification (`verify_merkle_epoch_receipt`).

@@ -26,6 +26,14 @@ from .archive import compact_run, export_run_archive, import_run_archive
 from .async_executor import AsyncDurableAgentRunner
 from .chaos import ChaosProfile, run_chaos_soak
 from .compaction_gc import execute_compaction_gc, plan_compaction, verify_merkle_epoch_receipt
+from .distributed_saga_coordinator import (
+    DistributedSagaCoordinator,
+    SagaCrashInjected,
+    SagaHandlers,
+    SagaLogEntry,
+    SagaStepSpec,
+    verify_saga_receipt,
+)
 from .executor import DurableAgentRunner
 from .idempotency import InjectedCrash, KeyedTool, ToolReceipt
 from .journal import ExecutionJournal
@@ -647,4 +655,127 @@ def run_v130_suite() -> dict[str, Any]:
     report = run_v120_suite()
     require(report.pop("sha256") == V120_SHA256, "v1.2.0 benchmark changed")
     report["scenarios"].extend((_pinned_gc_scenario(), _mixed_gc_scenario()))
+    return {**report, "sha256": sha256_canonical(report)}
+
+
+V140_SHA256 = "24b18b80c372826bdd816142773e8d8499baec6b827cf68781f87e323df2e175"
+
+
+def _saga_steps(*names: str) -> list[SagaStepSpec]:
+    return [
+        SagaStepSpec(
+            step_id=name, service=name, payload={}, idempotency_key=name, max_compensation_retries=2
+        )
+        for name in names
+    ]
+
+
+def _saga_service(outcome: str) -> SagaHandlers:
+    def execute(spec: SagaStepSpec) -> str:
+        if spec.step_id == "confirm" and outcome != "committed":
+            raise ValueError("confirmation declined")
+        return spec.idempotency_key
+
+    def compensate(spec: SagaStepSpec, saved: Any) -> str:
+        if outcome == "failed_compensation":
+            raise ValueError("release declined")
+        return str(saved)
+
+    return SagaHandlers(execute, compensate)
+
+
+def _saga_crash_scenario(directory: Path) -> dict[str, Any]:
+    plan = _saga_steps("reserve", "confirm")
+    recovered: list[str] = []
+    for outcome in ("committed", "compensated", "failed_compensation"):
+        handlers = dict.fromkeys((s.service for s in plan), _saga_service(outcome))
+        with DistributedSagaCoordinator(":memory:") as control:
+            control.start_saga(outcome, plan)
+            baseline = control.run_saga(outcome, handlers)
+        require(baseline.status == outcome and verify_saga_receipt(baseline), "invalid control")
+
+        for entry in baseline.log_entries:
+
+            def stop(
+                event: str, step: str | None, attempt: int, target: SagaLogEntry = entry
+            ) -> bool:
+                return (event, step, attempt) == (target.event, target.step_id, target.attempt)
+
+            path = directory / f"{outcome}-{entry.seq}.sqlite"
+            with DistributedSagaCoordinator(path) as writer:
+                writer.start_saga(outcome, plan)
+                try:
+                    writer.run_saga(outcome, handlers, crash_on=stop)
+                except SagaCrashInjected:
+                    pass
+                else:
+                    raise RuntimeError("missed saga crash boundary")
+            with DistributedSagaCoordinator(path) as reader:
+                prefix = reader.get_receipt(outcome)
+                require(
+                    prefix.log_entries == baseline.log_entries[: entry.seq], "lost crash prefix"
+                )
+                receipt = reader.run_saga(outcome, handlers)
+            require(
+                verify_saga_receipt(prefix)
+                and verify_saga_receipt(receipt)
+                and receipt.log_entries[: entry.seq] == prefix.log_entries
+                and receipt.step_statuses == baseline.step_statuses
+                and receipt.status == outcome
+                and receipt.committed_order == baseline.committed_order
+                and receipt.compensated_order == baseline.compensated_order,
+                "saga recovery diverged",
+            )
+            recovered.append(receipt.receipt_hash)
+    return {
+        "name": "S17_saga_crash_resume",
+        "crash_boundaries": len(recovered),
+        "receipts_sha256": sha256_canonical(recovered),
+    }
+
+
+def _saga_exhaustion_scenario(directory: Path) -> dict[str, Any]:
+    plan = _saga_steps("reserve", "charge", "pack", "ship")
+    undone: list[str] = []
+
+    def execute(spec: SagaStepSpec) -> dict[str, str]:
+        if spec.step_id == "ship":
+            raise ValueError("shipment declined")
+        return {"confirmation": spec.idempotency_key}
+
+    def compensate(spec: SagaStepSpec, saved: Any) -> None:
+        require(saved == {"confirmation": spec.idempotency_key}, "incorrect compensation input")
+        undone.append(spec.step_id)
+        if spec.step_id == "charge":
+            raise ValueError("refund declined")
+
+    path = directory / "order.sqlite"
+    handlers = dict.fromkeys((s.service for s in plan), SagaHandlers(execute, compensate))
+    with DistributedSagaCoordinator(path) as writer:
+        writer.start_saga("order", plan)
+        receipt = writer.run_saga("order", handlers)
+    with DistributedSagaCoordinator(path, readonly=True) as reader:
+        saved = reader.get_receipt("order")
+    require(
+        undone == ["pack", "charge", "charge", "reserve"]
+        and receipt.status == "failed_compensation"
+        and receipt.compensated_order == ("pack", "reserve")
+        and receipt.step_statuses["charge"] == "compensation_failed"
+        and receipt.model_dump_json() == saved.model_dump_json()
+        and verify_saga_receipt(saved),
+        "partial compensation did not preserve the rollback order or terminal receipt",
+    )
+    return {
+        "name": "S18_saga_compensation_exhaustion",
+        "rollback_attempts": undone,
+        "receipt_sha256": receipt.receipt_hash,
+    }
+
+
+def run_v140_suite() -> dict[str, Any]:
+    report = run_v130_suite()
+    require(report.pop("sha256") == V130_SHA256, "v1.3.0 benchmark changed")
+    with TemporaryDirectory() as directory:
+        path = Path(directory)
+        report["scenarios"].extend((_saga_crash_scenario(path), _saga_exhaustion_scenario(path)))
     return {**report, "sha256": sha256_canonical(report)}

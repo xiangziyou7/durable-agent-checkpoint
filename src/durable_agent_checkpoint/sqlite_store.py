@@ -80,6 +80,20 @@ def _receipt(row: sqlite3.Row) -> ToolReceipt:
     return ToolReceipt(output)
 
 
+def _enable_wal(db: sqlite3.Connection, timeout: float) -> None:
+    # During competing first opens the lock upgrade can bypass SQLite's busy handler.
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            db.execute("PRAGMA journal_mode=WAL")
+            return
+        except sqlite3.OperationalError as exc:
+            remaining = deadline - time.monotonic()
+            if exc.sqlite_errorcode != sqlite3.SQLITE_BUSY or remaining <= 0:
+                raise
+            time.sleep(min(0.01, remaining))
+
+
 class SqliteJournalStore(ExecutionJournal):
     """One connection per worker. Bound runner views share their owner's transaction."""
 
@@ -104,18 +118,7 @@ class SqliteJournalStore(ExecutionJournal):
             raise
 
     def _enable_wal(self) -> None:
-        # Competing first openers can receive SQLITE_BUSY during a lock upgrade
-        # without SQLite invoking the connection's busy handler.
-        deadline = time.monotonic() + self._timeout_seconds
-        while True:
-            try:
-                super()._enable_wal()
-                return
-            except sqlite3.OperationalError as exc:
-                remaining = deadline - time.monotonic()
-                if exc.sqlite_errorcode != sqlite3.SQLITE_BUSY or remaining <= 0:
-                    raise
-                time.sleep(min(0.01, remaining))
+        _enable_wal(self._db, self._timeout_seconds)
 
     def snapshot(self, run_id: str, branch_id: str = "main") -> StateSnapshot:
         with self._atomic_write():

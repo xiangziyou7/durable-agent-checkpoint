@@ -11,6 +11,7 @@ from .approval import ApprovalVerificationResult
 from .archive import RunArchiveManifest
 from .chaos import ChaosRunReport
 from .compaction_gc import CompactionGcReport, MerkleEpochReceipt
+from .distributed_saga_coordinator import SagaLogEntry, SagaReceipt, SagaStepSpec
 from .journal import ChainVerificationReport, JournalEntry, StateSnapshot
 from .lease import WorkerLease
 from .merkle import MerkleInclusionProof
@@ -21,7 +22,7 @@ from .verifier import VerificationReport
 
 
 def export_artifact_schemas(*, version: str = "0.2.0") -> dict[str, dict[str, Any]]:
-    if version not in ("0.2.0", "1.0.0", "1.1.0", "1.2.0", "1.3.0"):
+    if version not in ("0.2.0", "1.0.0", "1.1.0", "1.2.0", "1.3.0", "1.4.0"):
         raise ValueError("unknown schema bundle version")
     schemas = {
         model.__name__: {
@@ -37,11 +38,12 @@ def export_artifact_schemas(*, version: str = "0.2.0") -> dict[str, dict[str, An
             RunArchiveManifest,
             *((WorkerLease, RetryPolicy) if version != "0.2.0" else ()),
             *((SqliteAuditReport, ChaosRunReport) if version not in ("0.2.0", "1.0.0") else ()),
-            *((CompactionGcReport, MerkleEpochReceipt) if version == "1.3.0" else ()),
+            *((CompactionGcReport, MerkleEpochReceipt) if version in ("1.3.0", "1.4.0") else ()),
+            *((SagaStepSpec, SagaLogEntry, SagaReceipt) if version == "1.4.0" else ()),
         )
     }
 
-    if version in ("1.2.0", "1.3.0"):
+    if version in ("1.2.0", "1.3.0", "1.4.0"):
         for name, model in (
             ("approval_verification_result", ApprovalVerificationResult),
             ("merkle_inclusion_proof", MerkleInclusionProof),

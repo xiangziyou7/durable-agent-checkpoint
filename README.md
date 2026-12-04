@@ -2,7 +2,20 @@
 
 [中文说明](README.zh-CN.md)
 
-Resume a multi-step agent after a process crash, inspect its history, compact bounded cold prefixes with Merkle epoch receipts, and undo speculative tool calls. Version 1.3.0 runs offline on Python 3.11+ with Pydantic v2 and SQLite. It provides the durable execution component alongside `agent-eval-harness` for evaluation and `mcp-sandbox-guard` for runtime isolation.
+Resume a multi-step agent after a process crash, inspect its history, compact bounded cold prefixes with Merkle epoch receipts, and undo speculative tool calls. Version 1.4.0 runs offline on Python 3.11+ with Pydantic v2 and SQLite. It provides the durable execution component alongside `agent-eval-harness` for evaluation and `mcp-sandbox-guard` for runtime isolation.
+
+## Distributed sagas (v1.4.0)
+
+Register an ordered, nonempty plan with `DistributedSagaCoordinator.start_saga`. Pass a `SagaHandlers` pair for each service to `run_saga`. Each service should deduplicate calls by operation and idempotency key. After a failed step the coordinator compensates committed steps in reverse order. Reopening a terminal saga returns its recorded receipt.
+
+```sh
+dac saga-inspect --store orders.sqlite --saga-id order-42 > receipt.json
+dac saga-verify --receipt receipt.json
+dac export-schemas --version 1.4.0 --out-dir contracts
+dac benchmark --check
+```
+
+Inspection opens the store read-only. Verification checks the event chain and replays it against the receipt summary. The release includes 17 schemas and 18 benchmark scenarios.
 
 ## Lease-protected compaction GC and Merkle epoch receipts (v1.3.0)
 

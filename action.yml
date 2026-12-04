@@ -1,5 +1,5 @@
 name: Durable execution recovery check
-description: Install the local release and verify all ten v1.0.0 benchmark scenarios
+description: Install the local release and verify its deterministic benchmark suite
 runs:
   using: composite
   steps:

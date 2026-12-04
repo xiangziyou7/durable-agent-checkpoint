@@ -19,10 +19,12 @@ from ._benchmark import (
     V110_SHA256,
     V120_SHA256,
     V130_SHA256,
+    V140_SHA256,
     run_benchmarks,
     run_release_suite,
     run_v120_suite,
     run_v130_suite,
+    run_v140_suite,
 )
 from ._core import CheckpointError, canonical_json
 from .approval import ApprovalGate
@@ -34,6 +36,11 @@ from .compaction_gc import (
     execute_compaction_gc,
     plan_compaction,
     verify_merkle_epoch_receipt,
+)
+from .distributed_saga_coordinator import (
+    DistributedSagaCoordinator,
+    SagaReceipt,
+    verify_saga_receipt,
 )
 from .html_report import render_report
 from .journal import ExecutionJournal
@@ -118,8 +125,13 @@ def main(argv: Sequence[str] | None = None, *, stdout: TextIO | None = None) -> 
     subs = parser.add_subparsers(dest="command", required=True)
     schemas = subs.add_parser("export-schemas")
     schemas.add_argument("--out-dir", type=Path, required=True)
-    versions = ("1.0.0", "1.1.0", "1.2.0", "1.3.0")
+    versions = ("1.0.0", "1.1.0", "1.2.0", "1.3.0", "1.4.0")
     schemas.add_argument("--version", choices=("0.2.0", *versions), default="1.0.0")
+    saga_verify = subs.add_parser("saga-verify")
+    saga_verify.add_argument("--receipt", required=True, help="receipt JSON, inline or by path")
+    saga_inspect = subs.add_parser("saga-inspect")
+    saga_inspect.add_argument("--store", type=Path, required=True)
+    saga_inspect.add_argument("--saga-id", required=True)
     defaults = RetentionPolicy()
     for name in ("plan-gc", "run-gc"):
         gc = subs.add_parser(name)
@@ -183,7 +195,11 @@ def main(argv: Sequence[str] | None = None, *, stdout: TextIO | None = None) -> 
     ):
         sub = subs.add_parser(name)
         if name in ("benchmark", "report"):
-            sub.add_argument("--version", choices=versions, default="1.0.0")
+            sub.add_argument(
+                "--version",
+                choices=versions,
+                default=versions[-1] if name == "benchmark" else "1.0.0",
+            )
         if name == "report":
             sub.add_argument("--from-benchmark", action="store_true", required=True)
             sub.add_argument("--out", type=Path, required=True)
@@ -209,6 +225,20 @@ def main(argv: Sequence[str] | None = None, *, stdout: TextIO | None = None) -> 
     rc = 0
     try:
         result: dict[str, Any]
+        if args.command == "saga-verify":
+            try:
+                raw, _ = _json_arg(args.receipt)
+                saga_receipt = SagaReceipt.model_validate_json(canonical_json(raw), strict=True)
+                valid = verify_saga_receipt(saga_receipt)
+            except (OSError, TypeError, ValueError):
+                valid = False
+            print(canonical_json({"valid": valid}), file=stdout)
+            return int(not valid)
+        if args.command == "saga-inspect":
+            with DistributedSagaCoordinator(args.store, readonly=True) as coordinator:
+                saga_receipt = coordinator.get_receipt(args.saga_id)
+            print(canonical_json(saga_receipt.model_dump(mode="json")), file=stdout)
+            return 0
         if args.command in ("plan-gc", "run-gc"):
             return _gc(args, stdout)
         if args.command == "verify-gc-receipt":
@@ -306,6 +336,7 @@ def main(argv: Sequence[str] | None = None, *, stdout: TextIO | None = None) -> 
                 "1.1.0": (run_release_suite, V110_SHA256),
                 "1.2.0": (run_v120_suite, V120_SHA256),
                 "1.3.0": (run_v130_suite, V130_SHA256),
+                "1.4.0": (run_v140_suite, V140_SHA256),
             }
             suite, digest = suites[args.version]
             result = suite()

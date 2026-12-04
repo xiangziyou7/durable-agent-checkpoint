@@ -166,6 +166,14 @@ def render_report(report: dict[str, Any]) -> str:
                     f"Compacted {', '.join(scenario['compacted'])}. Skipped {reasons}. "
                     f"Rejected {scenario['tamper_rejections']} altered receipts"
                 )
+            elif name == "S17_saga_crash_resume":
+                detail = (
+                    f"Verified recovery at {scenario['crash_boundaries']} durable event boundaries"
+                )
+            elif name == "S18_saga_compensation_exhaustion":
+                detail = (
+                    f"Compensation attempts in order: {', '.join(scenario['rollback_attempts'])}"
+                )
             elif name == "chaos_soak_multi_worker_fencing":
                 detail = f"{len(scenario['trials'])} trials with seed {scenario['profile']['seed']}"
             elif name == "sqlite_wal_tamper_and_migration":

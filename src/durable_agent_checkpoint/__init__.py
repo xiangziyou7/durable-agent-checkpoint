@@ -40,6 +40,18 @@ from .compaction_gc import (
     plan_compaction,
     verify_merkle_epoch_receipt,
 )
+from .distributed_saga_coordinator import (
+    DistributedSagaCoordinator,
+    SagaCrashInjected,
+    SagaHandlers,
+    SagaLogEntry,
+    SagaReceipt,
+    SagaStatus,
+    SagaStepHandler,
+    SagaStepSpec,
+    SagaStepStatus,
+    verify_saga_receipt,
+)
 from .executor import DurableAgentRunner
 from .idempotency import (
     CrashInjector,
@@ -79,7 +91,7 @@ from .verifier import (
 
 JournalStore = ExecutionJournal
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 __all__ = [
     "ApprovalDecision",
@@ -103,6 +115,7 @@ __all__ = [
     "CrashInjector",
     "CrashPhase",
     "CrashPoint",
+    "DistributedSagaCoordinator",
     "DurableAgentRunner",
     "EffectAudit",
     "ExecutionCounts",
@@ -129,6 +142,14 @@ __all__ = [
     "RetryExhaustedError",
     "RetryPolicy",
     "RunArchiveManifest",
+    "SagaCrashInjected",
+    "SagaHandlers",
+    "SagaLogEntry",
+    "SagaReceipt",
+    "SagaStatus",
+    "SagaStepHandler",
+    "SagaStepSpec",
+    "SagaStepStatus",
     "SideEffectKind",
     "SideEffectLedger",
     "SqliteAuditReport",
@@ -164,6 +185,7 @@ __all__ = [
     "verify_append_only_extension",
     "verify_inclusion_proof",
     "verify_merkle_epoch_receipt",
+    "verify_saga_receipt",
     "verify_subrun_tree",
     "write_schema_bundle",
 ]

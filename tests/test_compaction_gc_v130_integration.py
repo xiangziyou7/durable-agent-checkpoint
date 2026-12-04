@@ -48,7 +48,7 @@ def _seed_run(db_path: Path, run_id: str, steps: int, *, clock: FakeClock | None
 
 
 def test_v130_top_level_exports_and_version() -> None:
-    assert __version__ == "1.3.0"
+    assert tuple(int(part) for part in __version__.split(".")[:2]) >= (1, 3)
     for sym in (
         RetentionPolicy,
         MerkleEpochReceipt,

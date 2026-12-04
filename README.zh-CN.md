@@ -1,6 +1,19 @@
 # durable-agent-checkpoint
 
-在多步 Agent 崩溃后恢复执行，核对每一次工具调用，对历史日志做受租约与审批/子运行保护的冷前缀压缩，并检查重复副作用。v1.3.0 需要 Python 3.11 或更高版本、Pydantic v2 和标准库 SQLite。安装与工作流示例、分支补偿、归档和链验证见[中文基础指南](README_zh.md)。
+在多步 Agent 崩溃后恢复执行，核对每一次工具调用，对历史日志做受租约与审批/子运行保护的冷前缀压缩，并检查重复副作用。v1.4.0 需要 Python 3.11 或更高版本、Pydantic v2 和标准库 SQLite。安装与工作流示例、分支补偿、归档和链验证见[中文基础指南](README_zh.md)。
+
+## 分布式 Saga（v1.4.0）
+
+通过 `DistributedSagaCoordinator.start_saga` 注册非空步骤列表。调用 `run_saga` 时传入各服务的执行与补偿函数，服务端按操作和幂等键去重。某一步失败后，协调器按提交的逆序补偿。即使某项补偿耗尽重试次数，也会继续处理更早的步骤。终态回执可在重启后按原字节读取。
+
+```sh
+dac saga-inspect --store orders.sqlite --saga-id order-42 > receipt.json
+dac saga-verify --receipt receipt.json
+dac export-schemas --version 1.4.0 --out-dir contracts
+dac benchmark --check
+```
+
+检查命令以只读方式打开数据库。离线验证会核对哈希链，并按事件重建回执摘要。本版提供 17 份 Schema 和 18 个基准场景。
 
 ## 受租约与治理事件保护的多运行压缩 GC（v1.3.0）
 

@@ -1,2 +1,3 @@
 schemas/artifact-schemas-*.json text eol=lf
 benchmarks/expected_results.json text eol=lf
+tests/test_distributed_saga_cand_a.py text eol=lf
